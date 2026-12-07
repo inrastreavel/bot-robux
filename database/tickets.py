@@ -1,5 +1,7 @@
 import aiosqlite
 from datetime import datetime
+from math import ceil
+from time import time
 
 from database.database import DATABASE
 
@@ -57,7 +59,7 @@ async def buscar_ticket(canal_id: int):
                 canal_id, user_id, staff_id, fechado_por,
                 categoria, robux, valor, vip, desconto,
                 desconto_aplicado, status, criado_em,
-                metodo_compra, robux_gamepass, vip_use_counted
+                metodo_compra, robux_gamepass, vip_use_counted, fechar_em
             FROM tickets
             WHERE canal_id = ?
             """,
@@ -72,7 +74,7 @@ async def assumir_ticket(canal_id: int, staff_id: int):
             """
             UPDATE tickets
             SET staff_id = ?, status = 'Em Atendimento'
-            WHERE canal_id = ?
+            WHERE canal_id = ? AND fechar_em IS NULL
             """,
             (staff_id, canal_id),
         )
@@ -88,7 +90,7 @@ async def atualizar_status_ticket(
     async with aiosqlite.connect(str(DATABASE)) as db:
         if staff_id is None:
             cursor = await db.execute(
-                "UPDATE tickets SET status = ? WHERE canal_id = ?",
+                "UPDATE tickets SET status = ?, fechar_em = NULL WHERE canal_id = ?",
                 (status, canal_id),
             )
         else:
@@ -96,7 +98,7 @@ async def atualizar_status_ticket(
                 """
                 UPDATE tickets
                 SET status = ?, staff_id = COALESCE(staff_id, ?)
-                WHERE canal_id = ?
+                WHERE canal_id = ? AND fechar_em IS NULL
                 """,
                 (status, staff_id, canal_id),
             )
@@ -105,16 +107,32 @@ async def atualizar_status_ticket(
 
 
 async def registrar_fechamento(canal_id: int, staff_id: int):
+    """Agenda uma única exclusão, 60 segundos após o fechamento."""
     async with aiosqlite.connect(str(DATABASE)) as db:
-        await db.execute(
+        cursor = await db.execute(
             """
             UPDATE tickets
-            SET fechado_por = ?, status = 'Fechado'
-            WHERE canal_id = ?
+            SET fechado_por = ?, status = 'Fechado',
+                fechar_em = ?
+            WHERE canal_id = ? AND fechar_em IS NULL
             """,
-            (staff_id, canal_id),
+            (staff_id, ceil(time() + 60), canal_id),
         )
         await db.commit()
+        return cursor.rowcount > 0
+
+
+async def listar_fechamentos_pendentes():
+    async with aiosqlite.connect(str(DATABASE)) as db:
+        cursor = await db.execute(
+            """
+            SELECT canal_id, fechar_em FROM tickets
+            WHERE fechar_em IS NOT NULL
+              AND fechar_em <= CAST(strftime('%s','now') AS INTEGER)
+            ORDER BY fechar_em
+            """
+        )
+        return await cursor.fetchall()
 
 
 async def atualizar_valores_ticket(
