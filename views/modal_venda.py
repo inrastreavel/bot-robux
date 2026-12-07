@@ -46,8 +46,11 @@ class RegistrarVenda(discord.ui.Modal, title="💰 Registrar Venda"):
         required=False
     )
 
-    def __init__(self, robux: int = 0, valor: float = 0):
+    def __init__(self, robux: int = 0, valor: float = 0, fechar_apos: bool = False):
         super().__init__()
+        self.fechar_apos = fechar_apos
+        if fechar_apos:
+            self.title = "Confirmar pagamento e fechar"
 
         if robux > 0:
             self.robux.default = str(robux)
@@ -65,7 +68,7 @@ class RegistrarVenda(discord.ui.Modal, title="💰 Registrar Venda"):
 
             if not await is_staff(interaction):
                 return await interaction.followup.send("Apenas a equipe pode registrar vendas.", ephemeral=True)
-            cliente_id = int(interaction.channel.topic)
+            cliente_id = None
 
             robux = int(self.robux.value)
 
@@ -77,17 +80,21 @@ class RegistrarVenda(discord.ui.Modal, title="💰 Registrar Venda"):
 
             db = await get_db()
 
-            if robux <= 0 or not math.isfinite(valor) or valor < 0:
+            if robux <= 0 or not math.isfinite(valor) or valor <= 0:
                 return await interaction.followup.send("Confira a quantidade de Robux e o valor pago.", ephemeral=True)
             await db.execute("BEGIN IMMEDIATE")
-            cursor = await db.execute("SELECT metodo_compra, status FROM tickets WHERE canal_id = ?", (interaction.channel.id,))
+            cursor = await db.execute("SELECT metodo_compra, status, user_id, fechar_em, categoria FROM tickets WHERE canal_id = ?", (interaction.channel.id,))
             ticket = await cursor.fetchone()
-            if ticket and ticket[1] == "finalizado":
+            if not ticket or ticket[3] is not None or "suporte" in str(ticket[4] or "").casefold():
+                return await interaction.followup.send("Ticket indisponível para registrar venda.", ephemeral=True)
+            cliente_id = int(ticket[2])
+            existente = await (await db.execute("SELECT id FROM vendas WHERE ticket_id = ?", (interaction.channel.id,))).fetchone()
+            if ticket[1] == "finalizado" or existente:
                 return await interaction.followup.send("Esta venda já foi registrada.", ephemeral=True)
             await adicionar_cliente(
                 db,
                 cliente_id,
-                interaction.user.display_name
+                str(cliente_id)
             )
 
             venda_id = await registrar_venda(
@@ -99,7 +106,8 @@ class RegistrarVenda(discord.ui.Modal, title="💰 Registrar Venda"):
                 self.pagamento.value,
                 data,
                 self.observacao.value,
-                metodo_compra=ticket[0] if ticket else "Outro"
+                metodo_compra=ticket[0] if ticket else "Outro",
+                ticket_id=interaction.channel.id
             )
 
             await atualizar_cliente(
@@ -132,6 +140,10 @@ class RegistrarVenda(discord.ui.Modal, title="💰 Registrar Venda"):
             )
 
             await db.commit()
+            if self.fechar_apos:
+                from views.botoes import _finalizar_ticket_com_avaliacao
+                await _finalizar_ticket_com_avaliacao(interaction, None)
+                return
             # A venda já foi confirmada no SQLite. Atualiza o ranking antes de
             # operações externas (cargos, mensagens do ticket etc.).
             ranking = interaction.client.get_cog("Ranking")
