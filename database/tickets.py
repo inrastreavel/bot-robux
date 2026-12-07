@@ -74,7 +74,7 @@ async def assumir_ticket(canal_id: int, staff_id: int):
             """
             UPDATE tickets
             SET staff_id = ?, status = 'Em Atendimento'
-            WHERE canal_id = ? AND fechar_em IS NULL
+            WHERE canal_id = ? AND fechar_em IS NULL AND lower(status) != 'finalizado'
             """,
             (staff_id, canal_id),
         )
@@ -90,7 +90,7 @@ async def atualizar_status_ticket(
     async with aiosqlite.connect(str(DATABASE)) as db:
         if staff_id is None:
             cursor = await db.execute(
-                "UPDATE tickets SET status = ?, fechar_em = NULL WHERE canal_id = ?",
+                "UPDATE tickets SET status = ?, fechar_em = NULL WHERE canal_id = ? AND fechar_em IS NULL AND lower(status) != 'finalizado'",
                 (status, canal_id),
             )
         else:
@@ -98,7 +98,7 @@ async def atualizar_status_ticket(
                 """
                 UPDATE tickets
                 SET status = ?, staff_id = COALESCE(staff_id, ?)
-                WHERE canal_id = ? AND fechar_em IS NULL
+                WHERE canal_id = ? AND fechar_em IS NULL AND lower(status) != 'finalizado'
                 """,
                 (status, staff_id, canal_id),
             )
