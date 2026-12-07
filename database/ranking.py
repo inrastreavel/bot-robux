@@ -1,278 +1,155 @@
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from collections import defaultdict
+import re
 import aiosqlite
-from datetime import datetime
-from math import ceil
-from time import time
+from database import database
 
-from database.database import DATABASE
+try:
+    FUSO_LOJA = ZoneInfo('America/Cuiaba')
+except ZoneInfoNotFoundError:
+    FUSO_LOJA = timezone(timedelta(hours=-4), 'Cuiabá')
 
+FORMATO = '%d/%m/%Y %H:%M'
 
-async def criar_ticket(
-    canal_id: int,
-    user_id: int,
-    categoria: str,
-    robux: int,
-    valor: float,
-    vip: bool,
-    desconto: float,
-    desconto_aplicado: bool,
-    metodo_compra: str = "Outro",
-    robux_gamepass: int = 0,
-    vip_use_counted: bool = False,
-):
-    async with aiosqlite.connect(str(DATABASE)) as db:
-        await db.execute(
-            """
-            INSERT INTO tickets (
-                canal_id, user_id, staff_id, fechado_por, categoria,
-                robux, valor, vip, desconto, desconto_aplicado,
-                status, criado_em, metodo_compra, robux_gamepass,
-                vip_use_counted
-            )
-            VALUES (
-                ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?,
-                datetime('now','localtime'), ?, ?, ?
-            )
-            """,
-            (
-                canal_id,
-                user_id,
-                categoria,
-                robux,
-                valor,
-                int(vip),
-                desconto,
-                int(desconto_aplicado),
-                "Aguardando",
-                metodo_compra,
-                robux_gamepass,
-                int(vip_use_counted),
-            ),
-        )
-        await db.commit()
+def agora_loja():
+    return datetime.now(FUSO_LOJA)
 
 
-async def buscar_ticket(canal_id: int):
-    async with aiosqlite.connect(str(DATABASE)) as db:
-        cursor = await db.execute(
-            """
-            SELECT
-                canal_id, user_id, staff_id, fechado_por,
-                categoria, robux, valor, vip, desconto,
-                desconto_aplicado, status, criado_em,
-                metodo_compra, robux_gamepass, vip_use_counted, fechar_em
-            FROM tickets
-            WHERE canal_id = ?
-            """,
-            (canal_id,),
-        )
-        return await cursor.fetchone()
+def mes_anterior(hoje):
+    return (hoje.replace(day=1) - timedelta(days=1)).strftime('%m/%Y')
 
 
-async def assumir_ticket(canal_id: int, staff_id: int):
-    async with aiosqlite.connect(str(DATABASE)) as db:
-        await db.execute(
-            """
-            UPDATE tickets
-            SET staff_id = ?, status = 'Em Atendimento'
-            WHERE canal_id = ? AND fechar_em IS NULL AND lower(status) != 'finalizado'
-            """,
-            (staff_id, canal_id),
-        )
-        await db.commit()
+def ler_avaliacao(titulo, campos):
+    """Somente o embed original de compra. Nunca resolve IDs por apelido."""
+    if titulo != '⭐ Nova Avaliação':
+        return None
+    cliente = campos.get('👤 Cliente', '').strip()
+    cliente = cliente.replace("\\<", "<").replace("\\>", ">").strip("` ")
+    link = re.fullmatch(r"\[.*\]\(https://discord\.com/users/(\d{15,20})\)", cliente, re.DOTALL)
+    if link:
+        cliente = link.group(1)
+    id_match = re.fullmatch(r'(?:<@!?(\d{15,20})>|`(\d{15,20})`|(\d{15,20}))', cliente)
+    quantidade = campos.get('🪙 Robux', '').strip()
+    valor = campos.get('💰 Valor', '').strip()
+    if not id_match or not re.fullmatch(r'\d+(?:\.\d{3})*', quantidade) or not re.fullmatch(r'R\$\s*\d+(?:\.\d{3})*,\d{2}', valor):
+        return None
+    usuario = int(next(v for v in id_match.groups() if v))
+    robux = int(quantidade.replace('.', ''))
+    centavos = int(valor.replace('R$', '').strip().replace('.', '').replace(',', ''))
+    if robux <= 0 or centavos <= 0:
+        return None
+    return usuario, robux, centavos
 
 
-async def atualizar_status_ticket(
-    canal_id: int,
-    status: str,
-    staff_id: int | None = None,
-):
-    """Atualiza o status e atribui o primeiro atendente que movimentar o ticket."""
-    async with aiosqlite.connect(str(DATABASE)) as db:
-        if staff_id is None:
-            cursor = await db.execute(
-                "UPDATE tickets SET status = ?, fechar_em = NULL WHERE canal_id = ? AND fechar_em IS NULL AND lower(status) != 'finalizado'",
-                (status, canal_id),
-            )
+async def _preparar(db):
+    await db.execute('''CREATE TABLE IF NOT EXISTS ranking_avaliacoes_recuperadas (
+        mensagem_id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL,
+        robux INTEGER NOT NULL, centavos INTEGER NOT NULL, data TEXT NOT NULL
+    )''')
+
+
+def _data(data):
+    try:
+        return datetime.strptime(data, FORMATO)
+    except (TypeError, ValueError):
+        return None
+
+
+def reconciliar(vendas, avaliacoes):
+    """Uma venda registrada pode corresponder a no máximo uma avaliação.
+    Usa ID do cliente, Robux, centavos e proximidade de datas; não altera vendas.
+    Retorna apenas avaliações sem correspondência. Datas legadas podem estar em UTC.
+    """
+    disponiveis = defaultdict(list)
+    for uid, robux, cents, data in vendas:
+        dt = _data(data)
+        if dt is not None:
+            disponiveis[(uid, robux, cents)].append(dt)
+    extras = []
+    for mid, uid, robux, cents, data in sorted(avaliacoes, key=lambda r: (_data(r[4]) or datetime.min, r[0])):
+        dt = _data(data)
+        if dt is None:
+            continue
+        candidatos = disponiveis[(uid, robux, cents)]
+        validos = [(abs((dt - d).total_seconds()), i) for i, d in enumerate(candidatos)
+                   if -timedelta(hours=6) <= dt - d <= timedelta(hours=48)]
+        if validos:
+            candidatos.pop(min(validos)[1])
         else:
-            cursor = await db.execute(
-                """
-                UPDATE tickets
-                SET status = ?, staff_id = COALESCE(staff_id, ?)
-                WHERE canal_id = ? AND fechar_em IS NULL AND lower(status) != 'finalizado'
-                """,
-                (status, staff_id, canal_id),
-            )
+            extras.append((mid, uid, robux, cents, data))
+    return extras
+
+
+async def _historico(candidatos=(), salvar=False):
+    async with aiosqlite.connect(database.DATABASE, timeout=20) as db:
+        await _preparar(db)
         await db.commit()
-        return cursor.rowcount > 0
-
-
-async def registrar_fechamento(canal_id: int, staff_id: int):
-    """Agenda uma única exclusão, 60 segundos após o fechamento."""
-    async with aiosqlite.connect(str(DATABASE)) as db:
-        cursor = await db.execute(
-            """
-            UPDATE tickets
-            SET fechado_por = ?, status = 'Fechado',
-                fechar_em = ?
-            WHERE canal_id = ? AND fechar_em IS NULL
-            """,
-            (staff_id, ceil(time() + 60), canal_id),
-        )
-        await db.commit()
-        return cursor.rowcount > 0
-
-
-async def listar_fechamentos_pendentes():
-    async with aiosqlite.connect(str(DATABASE)) as db:
-        cursor = await db.execute(
-            """
-            SELECT canal_id, fechar_em FROM tickets
-            WHERE fechar_em IS NOT NULL
-              AND fechar_em <= CAST(strftime('%s','now') AS INTEGER)
-            ORDER BY fechar_em
-            """
-        )
-        return await cursor.fetchall()
-
-
-async def atualizar_valores_ticket(
-    canal_id: int,
-    robux: int,
-    valor: float
-):
-    async with aiosqlite.connect(str(DATABASE)) as db:
-        await db.execute(
-            """
-            UPDATE tickets
-            SET robux = ?, valor = ?
-            WHERE canal_id = ?
-            """,
-            (robux, valor, canal_id),
-        )
-        await db.commit()
-
-
-async def fechar_ticket(canal_id: int):
-    async with aiosqlite.connect(str(DATABASE)) as db:
-        await db.execute(
-            "DELETE FROM tickets WHERE canal_id = ?",
-            (canal_id,),
-        )
-        await db.commit()
-
-
-async def aplicar_desconto_vip_ticket_atomic(
-    canal_id: int,
-    novo_valor: float,
-    desconto: float,
-    limite: int,
-):
-    """Aplica e contabiliza o VIP atomicamente, sem duplicidade."""
-
-    mes = datetime.now().strftime("%m/%Y")
-
-    async with aiosqlite.connect(str(DATABASE)) as db:
-
-        await db.execute("BEGIN IMMEDIATE")
-
-        cursor = await db.execute(
-            """
-            SELECT user_id, desconto_aplicado, vip_use_counted
-            FROM tickets
-            WHERE canal_id = ?
-            """,
-            (canal_id,),
-        )
-
-        ticket = await cursor.fetchone()
-
-        if ticket is None:
-            await db.rollback()
-            return "not_found"
-
-        user_id, desconto_aplicado, vip_use_counted = ticket
-
-        if bool(desconto_aplicado) or bool(vip_use_counted):
-            await db.rollback()
-            return "already_used"
-
-        cursor = await db.execute(
-            """
-            SELECT usos
-            FROM vip_uso
-            WHERE user_id = ? AND mes = ?
-            """,
-            (user_id, mes),
-        )
-
-        row = await cursor.fetchone()
-
-        usos = int(row[0]) if row else 0
-        limite = max(0, int(limite))
-
-        if usos >= limite:
-            await db.rollback()
-            return "limit_reached"
-
-        if row:
-            await db.execute(
-                """
-                UPDATE vip_uso
-                SET usos = usos + 1
-                WHERE user_id = ? AND mes = ?
-                """,
-                (user_id, mes),
-            )
+        if salvar:
+            await db.execute('BEGIN IMMEDIATE')
+            await db.executemany('INSERT OR IGNORE INTO ranking_avaliacoes_recuperadas VALUES (?, ?, ?, ?, ?)', candidatos)
         else:
-            await db.execute(
-                """
-                INSERT INTO vip_uso(user_id, mes, usos)
-                VALUES (?, ?, 1)
-                """,
-                (user_id, mes),
-            )
+            await db.execute('BEGIN')
+        vendas = await (await db.execute('''SELECT user_id, robux, CAST(ROUND(valor * 100) AS INTEGER), data
+            FROM vendas WHERE user_id IS NOT NULL AND robux IS NOT NULL AND valor IS NOT NULL''')).fetchall()
+        salvas = await (await db.execute('SELECT mensagem_id, user_id, robux, centavos, data FROM ranking_avaliacoes_recuperadas')).fetchall()
+        if salvar:
+            await db.commit()
+        existentes = {r[0]: r for r in salvas}
+        if not salvar:
+            for r in candidatos:
+                existentes.setdefault(r[0], r)
+        extras = reconciliar(vendas, list(existentes.values()))
+        return vendas, extras
 
-        await db.execute(
-            """
-            UPDATE tickets
-            SET
-                valor = ?,
-                desconto = ?,
-                desconto_aplicado = 1,
-                vip = 1,
-                vip_use_counted = 1
-            WHERE canal_id = ?
-              AND desconto_aplicado = 0
-              AND vip_use_counted = 0
-            """,
-            (novo_valor, desconto, canal_id),
-        )
 
+async def importar_avaliacoes(candidatos, aplicar=False):
+    _, extras = await _historico(candidatos, salvar=aplicar)
+    ids = {r[0] for r in candidatos}
+    recuperadas = [r for r in extras if r[0] in ids]
+    return len(recuperadas), sum(r[2] for r in recuperadas), sum(r[3] for r in recuperadas)
+
+
+async def _totais(mes=None):
+    vendas, extras = await _historico()
+    totais = defaultdict(lambda: [0, 0, 0])
+    for uid, robux, cents, data in vendas + [r[1:] for r in extras]:
+        if mes is not None and (not data or data[3:10] != mes):
+            continue
+        t = totais[uid]
+        t[0] += robux
+        t[1] += cents
+        t[2] += 1
+    return totais
+
+
+async def compradores(mes=None):
+    totais = await _totais(mes)
+    return sorted(((uid, *t) for uid, t in totais.items()), key=lambda r: (-r[2], -r[1], r[0]))[:10]
+
+
+async def compradores_do_mes(mes):
+    return await compradores(mes)
+
+
+async def resumo_mes(mes):
+    totais = await _totais(mes)
+    return sum(t[2] for t in totais.values()), len(totais), sum(t[0] for t in totais.values()), sum(t[1] for t in totais.values())
+
+
+async def paineis_salvos():
+    async with aiosqlite.connect(database.DATABASE) as db:
+        return await (await db.execute('SELECT canal_id, mensagem_id, periodo FROM paineis_ranking')).fetchall()
+
+
+async def salvar_painel(canal_id, mensagem_id, periodo='geral'):
+    async with aiosqlite.connect(database.DATABASE) as db:
+        await db.execute('''INSERT INTO paineis_ranking(canal_id, mensagem_id, periodo) VALUES (?, ?, ?)
+            ON CONFLICT(canal_id) DO UPDATE SET mensagem_id=excluded.mensagem_id, periodo=excluded.periodo''', (canal_id, mensagem_id, periodo))
         await db.commit()
 
-        return "applied"
 
-
-async def atualizar_desconto_vip_ticket(
-    canal_id: int,
-    novo_valor: float,
-    desconto: float
-):
-    """Compatibilidade com chamadas antigas."""
-
-    async with aiosqlite.connect(str(DATABASE)) as db:
-
-        await db.execute(
-            """
-            UPDATE tickets
-            SET
-                valor = ?,
-                desconto = ?,
-                desconto_aplicado = 1,
-                vip = 1
-            WHERE canal_id = ?
-            """,
-            (novo_valor, desconto, canal_id),
-        )
-
+async def esquecer_painel(canal_id, mensagem_id):
+    async with aiosqlite.connect(database.DATABASE) as db:
+        await db.execute('DELETE FROM paineis_ranking WHERE canal_id=? AND mensagem_id=?', (canal_id, mensagem_id))
         await db.commit()
