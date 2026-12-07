@@ -1,359 +1,460 @@
-import asyncio
-import logging
-import re
-import sqlite3
-import time
-from config import CANAL_AVALIACOES, GUILD_ID
-from datetime import datetime
-from database.ranking import ler_avaliacao, importar_avaliacoes, FORMATO, FUSO_LOJA
 
 import discord
-from discord import app_commands
+import asyncio
+import logging
+from pathlib import Path
 from discord.ext import commands, tasks
+from weakref import WeakValueDictionary
+from discord import app_commands
 
-from database.ranking import (
-    agora_loja, compradores, esquecer_painel, mes_anterior,
-    paineis_salvos, salvar_painel, resumo_mes,
-)
+from views.painel import AbrirTicket
 from utils.permissions import is_staff
-
-log = logging.getLogger(__name__)
-
-
-def formatar_reais(centavos):
-    reais, fracao = divmod(centavos, 100)
-    return f"{reais:,}".replace(",", ".") + f",{fracao:02d}"
+from database.configuracoes import obter_configuracoes, salvar_configuracoes
+from database.tickets import (
+    buscar_ticket, atualizar_status_ticket, fechar_ticket, listar_fechamentos_pendentes,
+)
+from utils.ticket_support import PURCHASE_METHODS, eh_anexo_comprovante, mencoes_administracao
 
 
-async def link_perfil(bot, usuario, cache):
-    uid = int(usuario)
-    agora = time.monotonic()
-    pessoa = bot.get_user(uid)
-    if pessoa is not None:
-        nome = pessoa.display_name
-    else:
-        entrada = cache.get(uid)
-        if entrada is not None and entrada[0] > agora:
-            nome = entrada[1]
-        else:
-            try:
-                pessoa = await asyncio.wait_for(bot.fetch_user(uid), timeout=5)
-                nome = pessoa.display_name
-            except (discord.HTTPException, asyncio.TimeoutError):
-                nome = None
-            if len(cache) >= 512:
-                cache.pop(next(iter(cache)))
-            cache[uid] = (agora + (300 if nome else 60), nome)
-    nome = nome or f"Perfil {uid}"
-    nome = " ".join(nome.split())[:80] or f"Perfil {uid}"
-    nome = discord.utils.escape_mentions(discord.utils.escape_markdown(nome))
-    return f"[{nome}](https://discord.com/users/{uid})"
+from utils.transcript import arquivar_ticket
+
+logger = logging.getLogger(__name__)
 
 
-async def montar_ranking(mes=None, automatico=False, *, bot, cache):
-    resultados = await compradores(mes)
-    periodo = mes if mes is not None else "Geral"
-    embed = discord.Embed(title=f"🏆 Top compradores • {periodo}", color=discord.Color.gold(), timestamp=agora_loja())
-    if resultados:
-        linhas = []
-        perfis = await asyncio.gather(*(link_perfil(bot, linha[0], cache) for linha in resultados))
-        for posicao, ((usuario, robux, centavos, compras), perfil) in enumerate(zip(resultados, perfis), 1):
-            dinheiro = formatar_reais(centavos)
-            quantidade = f"{robux:,}".replace(",", ".")
-            linhas.append(f"**{posicao}.** {perfil}\n{quantidade} Robux • R$ {dinheiro} • {compras} compra(s)")
-        embed.description = "\n\n".join(linhas)
-        lider = bot.get_user(int(resultados[0][0]))
-        if lider is not None:
-            embed.set_thumbnail(url=lider.display_avatar.url)
-    else:
-        embed.description = "Nenhuma compra registrada neste mês." if mes else "Nenhuma compra registrada."
-    periodo_texto = "Compras do mês" if mes else "Histórico completo"
-    rodape = f"Top 10 por valor gasto • {periodo_texto}"
-    if automatico:
-        rodape += " • Atualização a cada minuto"
-    embed.set_footer(text=rodape)
-    return embed
+class Tickets(commands.Cog):
 
-
-class Ranking(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self.lock = asyncio.Lock()
-        self.cache_perfis = {}
-        self.recuperacao_concluida = False
-        self.lock_recuperacao = asyncio.Lock()
+        self._locks_fechamento = WeakValueDictionary()
+        self._falhas_fechamento = {}
+
+    def _lock_ticket(self, canal_id):
+        lock = self._locks_fechamento.get(canal_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks_fechamento[canal_id] = lock
+        return lock
 
     async def cog_load(self):
-        self.atualizar.start()
-        self.recuperar_historico.start()
+        self.processar_fechamentos.start()
 
     def cog_unload(self):
-        self.atualizar.cancel()
-        self.recuperar_historico.cancel()
+        self.processar_fechamentos.cancel()
 
-    async def publicar(self, interaction, periodo="geral"):
-        if interaction.guild is None or not isinstance(interaction.channel, (discord.TextChannel, discord.Thread)):
-            return await interaction.response.send_message("Use este comando em um canal de texto do servidor.", ephemeral=True)
-        await interaction.response.defer(ephemeral=True)
-        canal = interaction.channel
-        async with self.lock:
-            try:
-                paineis = {canal_id: mensagem_id for canal_id, mensagem_id, _ in await paineis_salvos()}
-                mes = agora_loja().strftime("%m/%Y") if periodo == "mensal" else None
-                embed = await montar_ranking(mes, automatico=True, bot=self.bot, cache=self.cache_perfis)
-                if canal.id in paineis:
-                    try:
-                        await canal.get_partial_message(paineis[canal.id]).edit(
-                            embed=embed, allowed_mentions=discord.AllowedMentions.none()
-                        )
-                        await salvar_painel(canal.id, paineis[canal.id], periodo)
-                        return await interaction.followup.send("Painel deste canal atualizado.", ephemeral=True)
-                    except discord.NotFound:
-                        pass
-                mensagem = await canal.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
-                try:
-                    await salvar_painel(canal.id, mensagem.id, periodo)
-                except sqlite3.Error:
-                    await mensagem.delete()
-                    raise
-            except discord.HTTPException:
-                return await interaction.followup.send("Confira as permissões do bot para ver o canal, enviar mensagens e inserir links.", ephemeral=True)
-            except sqlite3.Error:
-                log.exception("Falha ao salvar ou consultar painel de ranking")
-                return await interaction.followup.send("Não foi possível salvar o painel no banco de dados.", ephemeral=True)
-        await interaction.followup.send("Painel de compradores publicado neste canal.", ephemeral=True)
-
-    @tasks.loop(minutes=1)
-    async def atualizar(self):
+    @tasks.loop(seconds=1)
+    async def processar_fechamentos(self):
         try:
-            await asyncio.wait_for(self.atualizar_paineis(), timeout=45)
+            pendentes = await listar_fechamentos_pendentes()
         except Exception:
-            log.exception("Falha na atualização automática do ranking")
-
-    @tasks.loop(minutes=1)
-    async def recuperar_historico(self):
-        if not self.recuperacao_concluida:
-            try:
-                canal = self.bot.get_channel(CANAL_AVALIACOES) or await self.bot.fetch_channel(CANAL_AVALIACOES)
-                if not isinstance(canal, discord.TextChannel) or canal.guild.id != GUILD_ID:
-                    raise ValueError("Canal de avaliações inválido")
-                inicio = datetime(2026, 12, 1, tzinfo=FUSO_LOJA)
-                fim = min(agora_loja(), datetime(2026, 12, 8, tzinfo=FUSO_LOJA))
-                if fim > inicio:
-                    async with self.lock_recuperacao:
-                        candidatos, ignorados, _ = await self.ler_canal(canal, inicio, fim, editar=False)
-                        resultado = await importar_avaliacoes(candidatos, True)
-                        self.recuperacao_concluida = True
-                        _, _, edits = await self.ler_canal(canal, inicio, fim, editar=True)
-                    log.info("Recuperação histórica: %s avaliações, %s ignoradas, %s links corrigidos, extras=%s", len(candidatos), ignorados, edits, resultado)
-                self.recuperacao_concluida = True
-            except Exception:
-                log.exception("Falha na recuperação histórica; nova tentativa no próximo ciclo")
-    @recuperar_historico.before_loop
-    async def aguardar_recuperacao(self):
-        await self.bot.wait_until_ready()
-
-    async def ler_canal(self, canal, inicio, fim, editar=False):
-        candidatos = []
-        ignorados = edits = 0
-        async for msg in canal.history(limit=None, after=inicio, before=fim, oldest_first=True):
-            if msg.author.id != self.bot.user.id:
+            logger.exception("[TICKETS] Falha ao consultar fechamentos programados.")
+            return
+        for canal_id, prazo in pendentes:
+            agora = asyncio.get_running_loop().time()
+            if self._falhas_fechamento.get(canal_id, 0) > agora:
                 continue
-            for indice, embed in enumerate(msg.embeds):
-                if embed.title != "⭐ Nova Avaliação":
-                    continue
-                compra = ler_avaliacao(embed.title, {f.name: f.value for f in embed.fields})
-                if compra is None:
-                    ignorados += 1
-                    continue
-                # Avaliações novas vinculadas a venda já persistida não são uma segunda venda.
-                if not re.search(r"\| Ticket \d+$", embed.footer.text or ""):
-                    candidatos.append((msg.id, *compra, msg.created_at.astimezone(FUSO_LOJA).strftime(FORMATO)))
-                if editar:
-                    for i, campo in enumerate(embed.fields):
-                        if campo.name == "👤 Cliente" and "https://discord.com/users/" not in campo.value:
-                            perfil = await link_perfil(self.bot, compra[0], self.cache_perfis)
-                            novo = embed.copy()
-                            novo.set_field_at(i, name=campo.name, value=perfil, inline=campo.inline)
-                            embeds = list(msg.embeds)
-                            embeds[indice] = novo
-                            try:
-                                await msg.edit(embeds=embeds, allowed_mentions=discord.AllowedMentions.none())
-                                edits += 1
-                            except discord.HTTPException:
-                                log.warning("Não foi possível editar avaliação %s", msg.id)
-                            break
-                break
-        return candidatos, ignorados, edits
-
-    async def atualizar_paineis(self):
-        try:
-            async with self.lock:
-                paineis = await paineis_salvos()
-                if not paineis:
-                    return 0, 0
-                embeds = {}
-                mes_atual = agora_loja().strftime("%m/%Y")
-                atualizados = falhas = 0
-                for canal_id, mensagem_id, periodo in paineis:
-                    if periodo not in embeds:
-                        embeds[periodo] = await montar_ranking(
-                            mes_atual if periodo == "mensal" else None, automatico=True,
-                            bot=self.bot, cache=self.cache_perfis
-                        )
+            async with self._lock_ticket(canal_id):
+                try:
+                    ticket = await buscar_ticket(canal_id)
+                    if ticket is None or ticket[15] != prazo:
+                        self._falhas_fechamento.pop(canal_id, None)
+                        continue
+                    canal = self.bot.get_channel(canal_id)
+                    if canal is None:
+                        canal = await self.bot.fetch_channel(canal_id)
                     try:
-                        canal = self.bot.get_partial_messageable(canal_id)
-                        await canal.get_partial_message(mensagem_id).edit(
-                            embed=embeds[periodo], allowed_mentions=discord.AllowedMentions.none()
-                        )
-                        atualizados += 1
-                    except discord.NotFound:
-                        await esquecer_painel(canal_id, mensagem_id)
-                        falhas += 1
-                    except discord.HTTPException:
-                        falhas += 1
-                        log.exception("Falha ao atualizar painel de ranking no canal %s", canal_id)
-                return atualizados, falhas
-        except sqlite3.Error:
-            log.exception("Falha ao consultar o banco do ranking")
-            return None
+                        await arquivar_ticket(canal, ticket)
+                    except Exception:
+                        self._falhas_fechamento[canal_id] = asyncio.get_running_loop().time() + 60
+                        logger.exception("[TRANSCRIPT] Falha no ticket %s; canal preservado para nova tentativa.", canal_id)
+                        continue
+                    await canal.delete(reason="Fechamento automático após arquivamento do transcript")
+                except discord.NotFound:
+                    pass  # O canal já foi apagado.
+                except Exception:
+                    self._falhas_fechamento[canal_id] = agora + 15
+                    logger.exception("[TICKETS] Falha ao apagar o ticket %s; tentando novamente.", canal_id)
+                    continue
+                try:
+                    await fechar_ticket(canal_id)
+                    self._falhas_fechamento.pop(canal_id, None)
+                except Exception:
+                    self._falhas_fechamento[canal_id] = agora + 15
+                    logger.exception("[TICKETS] Falha ao limpar o ticket %s do banco.", canal_id)
 
-    @atualizar.before_loop
-    async def aguardar_discord(self):
+    @processar_fechamentos.before_loop
+    async def antes_processar_fechamentos(self):
         await self.bot.wait_until_ready()
 
-    @app_commands.command(name="ranking", description="Publica ou atualiza o painel automático de compradores neste canal.")
-    async def ranking(self, interaction: discord.Interaction):
-        if not await is_staff(interaction):
-            return await interaction.response.send_message("Comando reservado à equipe.", ephemeral=True)
-        await self.publicar(interaction)
+    @app_commands.command(
+        name="painel",
+        description="Enviar painel de atendimento."
+    )
+    async def painel(self, interaction: discord.Interaction):
 
-    @app_commands.command(name="ranking_mes", description="Publica ou muda o painel deste canal para o ranking automático do mês atual.")
-    async def ranking_mes(self, interaction: discord.Interaction):
-        if not await is_staff(interaction):
-            return await interaction.response.send_message("Comando reservado à equipe.", ephemeral=True)
-        await self.publicar(interaction, periodo="mensal")
+        etapa = "Iniciando comando"
 
-    @app_commands.command(name="ranking_recalcular", description="Consulta todas as vendas do mês e atualiza os painéis salvos.")
-    async def recalcular(self, interaction: discord.Interaction):
-        if not await is_staff(interaction):
-            return await interaction.response.send_message("Comando reservado à equipe.", ephemeral=True)
-        await interaction.response.defer(ephemeral=True)
-        mes = agora_loja().strftime("%m/%Y")
         try:
-            vendas, clientes, robux, centavos = await asyncio.wait_for(resumo_mes(mes), timeout=20)
-            resultado = await asyncio.wait_for(self.atualizar_paineis(), timeout=25)
-        except asyncio.TimeoutError:
-            return await interaction.followup.send("O ranking está ocupado ou o Discord demorou a responder. A atualização automática continuará; tente novamente em instantes.", ephemeral=True)
-        except Exception as exc:
-            log.exception("Falha ao recalcular ranking")
-            return await interaction.followup.send(f"Falha ao atualizar ranking ({type(exc).__name__}). Confira o console.", ephemeral=True)
-        if resultado is None:
-            return await interaction.followup.send("Vendas consultadas, mas houve uma falha no banco ao atualizar os painéis.", ephemeral=True)
-        atualizados, falhas = resultado
-        quantidade = f"{robux:,}".replace(",", ".")
-        mensagem = (
-            f"✅ Histórico de **{mes}** recalculado.\n"
-            f"Vendas registradas: **{vendas}** • Compradores: **{clientes}**\n"
-            f"Robux: **{quantidade}** • Total: **R$ {formatar_reais(centavos)}**\n"
-        )
-        mensagem += f"Painéis atualizados: **{atualizados}** • Falhas ou painéis removidos: **{falhas}**."
-        if not atualizados:
-            mensagem += "\nUse `/ranking` ou `/ranking_mes` para publicar um painel."
-        await interaction.followup.send(mensagem, ephemeral=True)
-
-    @app_commands.command(name="ranking_adicionar", description="Recupera uma venda confirmada ausente do banco.")
-    @app_commands.describe(ticket_id="ID original do ticket", data="Data real: DD/MM/AAAA HH:MM")
-    async def adicionar(self, interaction: discord.Interaction, cliente: discord.User, robux: int, valor: float, ticket_id: str, data: str):
-        if not interaction.guild or not interaction.user.guild_permissions.administrator:
-            return await interaction.response.send_message("Apenas administradores.", ephemeral=True)
-        await interaction.response.defer(ephemeral=True)
-        from database.database import get_db, registrar_venda, adicionar_cliente, atualizar_cliente, adicionar_staff, atualizar_staff
-        import math
-        try:
-            dt = datetime.strptime(data, FORMATO).replace(tzinfo=FUSO_LOJA)
-            if dt > agora_loja() or not ticket_id.isdecimal() or not 15 <= len(ticket_id) <= 19 or int(ticket_id) >= 2**63 or robux <= 0 or not math.isfinite(valor) or valor <= 0:
-                raise ValueError()
-            data = dt.strftime(FORMATO)
-        except ValueError:
-            return await interaction.followup.send("Confira ID, data, Robux e valor pago.", ephemeral=True)
-        db = await get_db()
-        try:
-            await db.execute("BEGIN IMMEDIATE")
-            existente = await (await db.execute("SELECT id FROM vendas WHERE ticket_id = ? OR (ticket_id IS NULL AND user_id = ? AND robux = ? AND ROUND(valor*100) = ? AND substr(data,1,10) = ?)", (int(ticket_id), cliente.id, robux, round(valor*100), data[:10]))).fetchone()
-            if existente:
-                return await interaction.followup.send(f"Venda #{existente[0]} já registrada ou possível duplicata antiga. Confira antes de importar.", ephemeral=True)
-            await adicionar_cliente(db, cliente.id, cliente.display_name)
-            await adicionar_staff(db, interaction.user.id, interaction.user.display_name)
-            venda = await registrar_venda(db, cliente.id, interaction.user.id, valor, robux, "Recuperado", data, "Recuperação administrativa", ticket_id=int(ticket_id))
-            await atualizar_cliente(db, cliente.id, valor, robux, data)
-            await atualizar_staff(db, interaction.user.id, valor, robux)
-            await db.commit()
-        except Exception:
-            log.exception("Erro na recuperação manual")
-            return await interaction.followup.send("Falha ao salvar; confira os logs.", ephemeral=True)
-        finally:
-            await db.close()
-        await interaction.followup.send(f"Venda #{venda} salva para {cliente.mention}. Ranking e cargos serão sincronizados automaticamente.", ephemeral=True)
-
-    @app_commands.command(name="ranking_importar_avaliacoes", description="Recupera compras antigas do canal de avaliações deste mês.")
-    @app_commands.describe(aplicar="False: simular. True: incluir no ranking após conferir a simulação.", canal="Canal de avaliações de compra (opcional)")
-    async def importar(self, interaction: discord.Interaction, aplicar: bool = False, canal: discord.TextChannel | None = None):
-        if not await is_staff(interaction):
-            return await interaction.response.send_message("Comando reservado à equipe.", ephemeral=True)
-        if interaction.guild is None:
-            return await interaction.response.send_message("Use no servidor.", ephemeral=True)
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        try:
-            if canal is None:
-                canal = interaction.guild.get_channel(CANAL_AVALIACOES)
-                if canal is None:
-                    canal = await interaction.guild.fetch_channel(CANAL_AVALIACOES)
-            if not isinstance(canal, discord.TextChannel) or canal.guild.id != interaction.guild.id:
-                return await interaction.followup.send("Selecione o canal de avaliações de compras deste servidor.", ephemeral=True)
-            inicio = agora_loja().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-            fim = agora_loja()
-            if self.lock_recuperacao.locked():
-                return await interaction.followup.send("A recuperação automática está em andamento. O ranking continua independente.", ephemeral=True)
-            async with self.lock_recuperacao:
-                candidatos, ignorados, edits = await asyncio.wait_for(self.ler_canal(canal, inicio, fim, editar=False), timeout=90)
-                quantidade, robux, centavos = await importar_avaliacoes(candidatos, aplicar)
-            mensagem = (
-                f"**{'Importação concluída' if aplicar else 'Simulação — nenhuma compra importada'}** • {inicio:%m/%Y}\n"
-                f"Avaliações válidas encontradas: **{len(candidatos)}**\n"
-                f"Avaliações sem dados válidos: **{ignorados}**\n"
-                f"Compras das avaliações sem venda correspondente: **{quantidade}**\n"
-                f"Total recuperável: **{robux:,} Robux** • **R$ {formatar_reais(centavos)}**\n"
-                "A correspondência é estimada por cliente, quantidade, valor e proximidade de datas. "
-                "Avaliações não são comprovantes de pagamento; confira os pedidos antes de aplicar. "
-                "A recuperação afeta o ranking e os cargos de comprador."
+            # Confirma a interação
+            etapa = "Confirmando interação"
+            await interaction.response.defer(
+                ephemeral=True,
+                thinking=True
             )
-            if aplicar:
-                resultado = await asyncio.wait_for(self.atualizar_paineis(), timeout=25)
-                mensagem += f"\nPainéis atualizados: **{resultado[0]}**." if resultado else "\nNão foi possível atualizar os painéis agora."
-            else:
-                mensagem += "\nSe os dados estiverem corretos, execute novamente com `aplicar: True`."
-            await interaction.followup.send(mensagem, ephemeral=True)
-        except asyncio.TimeoutError:
-            await interaction.followup.send("A atualização demorou demais. Confira o ranking automático e o console.", ephemeral=True)
-        except discord.HTTPException:
-            log.exception("Falha ao ler canal de avaliações")
-            await interaction.followup.send("Confira se o canal existe e se o bot tem permissões Ver canal e Ler histórico de mensagens.", ephemeral=True)
-        except sqlite3.Error:
-            log.exception("Falha ao recuperar avaliações")
-            await interaction.followup.send("Falha no banco ao recuperar avaliações.", ephemeral=True)
 
-    @app_commands.command(name="ranking_passado", description="Mostra o top do mês passado ou de outro mês encerrado.")
-    @app_commands.describe(mes="Mês opcional no formato MM/AAAA")
-    async def passado(self, interaction: discord.Interaction, mes: str | None = None):
-        hoje = agora_loja().date()
-        mes = mes_anterior(hoje) if mes is None else mes.strip()
-        if not re.fullmatch(r"(0[1-9]|1[0-2])/[0-9]{4}", mes):
-            return await interaction.response.send_message("Informe o mês no formato MM/AAAA.", ephemeral=True)
-        if (int(mes[3:]), int(mes[:2])) >= (hoje.year, hoje.month):
-            return await interaction.response.send_message("Escolha um mês que já terminou.", ephemeral=True)
-        await interaction.response.send_message(embed=await montar_ranking(mes, bot=self.bot, cache=self.cache_perfis), allowed_mentions=discord.AllowedMentions.none())
+            # Verifica permissão
+            etapa = "Verificando permissão de Staff"
+            print(f"[PAINEL] {etapa}")
+
+            permitido = await asyncio.wait_for(
+                is_staff(interaction),
+                timeout=15
+            )
+
+            if not permitido:
+                await interaction.followup.send(
+                    "❌ Você não possui permissão.",
+                    ephemeral=True
+                )
+                return
+
+            # Busca configurações
+            etapa = "Carregando configurações"
+            print(f"[PAINEL] {etapa}")
+
+            config = await asyncio.wait_for(
+                obter_configuracoes(),
+                timeout=15
+            )
+
+            if not isinstance(config, dict):
+                raise TypeError(
+                    "obter_configuracoes() não retornou um dicionário."
+                )
+
+            # Cria embed
+            etapa = "Montando embed"
+            print(f"[PAINEL] {etapa}")
+
+            enabled_methods = config.get("enabled_methods", {})
+            korblox_enabled = bool(enabled_methods.get("Korblox", True))
+
+            descricao_painel = config.get(
+                "panel_description",
+                "Escolha uma opção abaixo."
+            )
+
+            # Esconde a linha de Korblox da descrição quando o botão estiver desativado.
+            if not korblox_enabled:
+                descricao_painel = "\n".join(
+                    linha
+                    for linha in descricao_painel.splitlines()
+                    if not (
+                        "comprar" in linha.casefold()
+                        and "korblox" in linha.casefold()
+                    )
+                ).strip()
+
+            embed = discord.Embed(
+                title=config.get(
+                    "panel_title",
+                    "🛒 Atendimento Campany"
+                ),
+                description=descricao_painel,
+                color=discord.Color.blue()
+            )
+
+            # Localiza imagem
+            etapa = "Localizando imagem"
+            print(f"[PAINEL] {etapa}")
+
+            image_path = (
+                Path(__file__).resolve().parent.parent
+                / "assets"
+                / "campany-store.png"
+            )
+
+            if not image_path.is_file():
+                raise FileNotFoundError(
+                    f"Imagem não encontrada: {image_path}"
+                )
+
+            embed.set_image(
+                url="attachment://campany-store.png"
+            )
+
+            embed.set_footer(
+                text="Campany • Atendimento Automático"
+            )
+
+            # Cria botões
+            etapa = "Criando botões"
+            print(f"[PAINEL] {etapa}")
+
+            view = AbrirTicket(korblox_enabled=korblox_enabled)
+
+            # Envia painel
+            etapa = "Enviando painel no Discord"
+            print(f"[PAINEL] {etapa}")
+
+            if interaction.channel is None:
+                raise RuntimeError(
+                    "Não foi possível identificar o canal."
+                )
+
+            arquivo = discord.File(
+                str(image_path),
+                filename="campany-store.png"
+            )
+
+            try:
+                await asyncio.wait_for(
+                    interaction.channel.send(
+                        embed=embed,
+                        view=view,
+                        file=arquivo
+                    ),
+                    timeout=30
+                )
+            finally:
+                arquivo.close()
+
+            # Confirma sucesso
+            await interaction.followup.send(
+                "✅ Painel enviado com sucesso!",
+                ephemeral=True
+            )
+
+            print("[PAINEL] Painel enviado com sucesso!")
+
+        except asyncio.TimeoutError:
+            logger.exception(
+                f"[PAINEL] Tempo esgotado na etapa: {etapa}"
+            )
+
+            mensagem = (
+                f"⏳ O comando demorou demais na etapa: **{etapa}**."
+            )
+
+            try:
+                await interaction.followup.send(
+                    mensagem,
+                    ephemeral=True
+                )
+            except discord.HTTPException:
+                pass
+
+        except Exception as erro:
+            logger.exception(
+                f"[PAINEL] Erro na etapa: {etapa}"
+            )
+
+            mensagem = (
+                f"❌ Erro ao executar o painel.\n"
+                f"**Etapa:** {etapa}\n"
+                f"**Erro:** `{type(erro).__name__}`"
+            )
+
+            try:
+                if interaction.response.is_done():
+                    await interaction.followup.send(
+                        mensagem,
+                        ephemeral=True
+                    )
+                else:
+                    await interaction.response.send_message(
+                        mensagem,
+                        ephemeral=True
+                    )
+            except discord.HTTPException:
+                logger.exception(
+                    "[PAINEL] Não foi possível responder ao Discord."
+                )
+
+
+
+    @app_commands.command(
+        name="canalavaliacao",
+        description="Define onde serão publicadas as avaliações dos tickets de suporte.",
+    )
+    @app_commands.describe(canal="Canal de texto para receber as avaliações de suporte.")
+    async def canalavaliacao(
+        self,
+        interaction: discord.Interaction,
+        canal: discord.TextChannel,
+    ):
+        if interaction.guild is None:
+            return await interaction.response.send_message(
+                "❌ Este comando só pode ser usado dentro de um servidor.",
+                ephemeral=True,
+            )
+
+        administradores_fixos = {
+            1459424313483591711,
+            1395249767671660584,
+        }
+        permitido = (
+            interaction.user.id == interaction.guild.owner_id
+            or interaction.user.id in administradores_fixos
+            or interaction.user.guild_permissions.administrator
+        )
+        if not permitido:
+            return await interaction.response.send_message(
+                "❌ Apenas o dono ou administradores do servidor podem configurar o canal de avaliações.",
+                ephemeral=True,
+            )
+
+        config = await obter_configuracoes()
+        config["support_reviews_channel_id"] = canal.id
+        await salvar_configuracoes(config)
+
+        await interaction.response.send_message(
+            f"✅ Canal de avaliações do suporte configurado: {canal.mention}.\n"
+            "A partir de agora, as avaliações dos tickets de **Suporte Técnico** serão publicadas nesse canal. "
+            "As avaliações de compras continuam no canal de avaliações já utilizado.",
+            ephemeral=True,
+        )
+
+    @app_commands.command(
+        name="reabrirticket",
+        description="Reabrir um ticket encerrado e reativar os botões de atendimento."
+    )
+    async def reabrirticket(self, interaction: discord.Interaction):
+        if not await is_staff(interaction):
+            return await interaction.response.send_message(
+                "❌ Apenas a equipe pode reabrir tickets.", ephemeral=True
+            )
+
+        async with self._lock_ticket(interaction.channel.id):
+            await self._reabrir_ticket(interaction)
+
+    async def _reabrir_ticket(self, interaction: discord.Interaction):
+        ticket = await buscar_ticket(interaction.channel.id)
+        if ticket is None:
+            return await interaction.response.send_message(
+                "❌ Este canal não possui um ticket no banco de dados.", ephemeral=True
+            )
+        if str(ticket[10]).casefold() != "fechado":
+            return await interaction.response.send_message(
+                "ℹ️ Este ticket já está aberto.", ephemeral=True
+            )
+
+        await interaction.response.defer(ephemeral=True)
+        from views.botoes import TicketButtons, SupportTicketButtons
+        from views.tutorial_gamepass import TutorialGamepassTicketButton
+
+        eh_suporte = "suporte" in str(ticket[4] or "").casefold()
+        painel = None
+        avaliacoes = []
+        async for msg in interaction.channel.history(limit=100):
+            ids = {
+                component.custom_id
+                for row in msg.components
+                for component in row.children
+                if getattr(component, "custom_id", None)
+            }
+            if "assumir_ticket" in ids or "support_assumir_ticket" in ids:
+                painel = msg
+            if "avaliacao_iniciar" in ids or (
+                msg.embeds and msg.embeds[0].title and
+                msg.embeds[0].title.startswith("⭐ Avaliação")
+            ):
+                avaliacoes.append(msg)
+
+        if painel is None:
+            return await interaction.followup.send(
+                "❌ Não encontrei a mensagem original com os botões. Nenhuma alteração foi feita.",
+                ephemeral=True
+            )
+
+        if eh_suporte:
+            view = SupportTicketButtons()
+        else:
+            vip_aplicado = bool(ticket[9]) or bool(ticket[14])
+            view = TicketButtons(vip_aplicado=vip_aplicado)
+            if str(ticket[12] or "") == "Gamepass":
+                view.add_item(TutorialGamepassTicketButton())
+
+        embed = painel.embeds[0].copy() if painel.embeds else None
+        if embed is not None:
+            linhas = (embed.description or "").splitlines()
+            linhas = [
+                "📌 **Status:** 🟢 Aguardando atendimento"
+                if linha.startswith("📌 **Status:**") else linha
+                for linha in linhas
+            ]
+            embed.description = "\n".join(linhas)
+            embed.color = discord.Color.green()
+
+        try:
+            await painel.edit(embed=embed, view=view)
+        except discord.HTTPException:
+            return await interaction.followup.send(
+                "❌ Não foi possível restaurar os botões. Verifique as permissões do bot.",
+                ephemeral=True
+            )
+
+        await atualizar_status_ticket(interaction.channel.id, "Aguardando")
+        self._falhas_fechamento.pop(interaction.channel.id, None)
+        # Restaura a permissão individual retirada de quem fechou o ticket.
+        fechado_por = ticket[3]
+        if fechado_por:
+            membro = interaction.guild.get_member(int(fechado_por))
+            if membro:
+                overwrite = interaction.channel.overwrites_for(membro)
+                if overwrite.send_messages is False:
+                    overwrite.send_messages = None
+                    try:
+                        await interaction.channel.set_permissions(membro, overwrite=overwrite)
+                    except discord.HTTPException:
+                        pass
+
+        # A avaliação anterior já não deve aceitar respostas.
+        for msg in avaliacoes:
+            try:
+                await msg.edit(view=None)
+            except discord.HTTPException:
+                pass
+
+        await interaction.followup.send(
+            "✅ Ticket reaberto. Os botões do painel estão ativos novamente.",
+            ephemeral=True
+        )
+
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message):
+        """Notifica os dois responsáveis quando o cliente envia comprovante no ticket de compra."""
+        if message.author.bot or message.guild is None or not message.attachments:
+            return
+
+        try:
+            ticket = await buscar_ticket(message.channel.id)
+            if ticket is None:
+                return
+
+            cliente_id = int(ticket[1])
+            metodo = ticket[12] if len(ticket) > 12 and ticket[12] else "Outro"
+            status = str(ticket[10] or "")
+            if message.author.id != cliente_id or metodo not in PURCHASE_METHODS or status.casefold() == "fechado":
+                return
+
+            comprovantes = [anexo for anexo in message.attachments if eh_anexo_comprovante(anexo)]
+            if not comprovantes:
+                return
+
+            config = await obter_configuracoes()
+            mencoes, allowed_mentions = mencoes_administracao(config)
+            nomes = discord.utils.escape_mentions(", ".join(anexo.filename for anexo in comprovantes)).replace("`", "")
+            texto = (
+                f"📎 **Comprovante recebido!**\n"
+                f"Cliente: **{discord.utils.escape_mentions(message.author.display_name)}** (`{message.author.id}`)\n"
+                f"Arquivo(s): `{nomes[:500]}`\n"
+                f"{mencoes}"
+            ).strip()
+            await message.channel.send(content=texto, allowed_mentions=allowed_mentions)
+        except Exception:
+            logger.exception("[TICKETS] Erro ao processar possível comprovante enviado no ticket.")
+
 
 
 async def setup(bot):
-    await bot.add_cog(Ranking(bot))
+    await bot.add_cog(Tickets(bot))
