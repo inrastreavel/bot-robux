@@ -47,9 +47,13 @@ async def criar_banco():
 
         await db.execute("""
             CREATE TABLE IF NOT EXISTS paineis_ranking (
-                canal_id INTEGER PRIMARY KEY, mensagem_id INTEGER NOT NULL
+                canal_id INTEGER PRIMARY KEY, mensagem_id INTEGER NOT NULL,
+                periodo TEXT NOT NULL DEFAULT 'geral'
             )
         """)
+        colunas_painel = await db.execute("PRAGMA table_info(paineis_ranking)")
+        if "periodo" not in {c[1] for c in await colunas_painel.fetchall()}:
+            await db.execute("ALTER TABLE paineis_ranking ADD COLUMN periodo TEXT NOT NULL DEFAULT 'geral'")
         await db.execute("CREATE INDEX IF NOT EXISTS vendas_por_mes ON vendas(substr(data, 4, 7), user_id)")
 
         # TICKETS
