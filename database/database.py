@@ -54,6 +54,10 @@ async def criar_banco():
         colunas_painel = await db.execute("PRAGMA table_info(paineis_ranking)")
         if "periodo" not in {c[1] for c in await colunas_painel.fetchall()}:
             await db.execute("ALTER TABLE paineis_ranking ADD COLUMN periodo TEXT NOT NULL DEFAULT 'geral'")
+        colunas = await db.execute("PRAGMA table_info(vendas)")
+        if "ticket_id" not in {c[1] for c in await colunas.fetchall()}:
+            await db.execute("ALTER TABLE vendas ADD COLUMN ticket_id INTEGER")
+        await db.execute("CREATE UNIQUE INDEX IF NOT EXISTS vendas_ticket_unico ON vendas(ticket_id) WHERE ticket_id IS NOT NULL")
         await db.execute("CREATE INDEX IF NOT EXISTS vendas_por_mes ON vendas(substr(data, 4, 7), user_id)")
 
         # TICKETS
@@ -93,6 +97,11 @@ async def criar_banco():
         await db.execute(
             "UPDATE tickets SET vip_use_counted = 1 WHERE desconto_aplicado = 1 AND vip_use_counted = 0"
         )
+        await db.execute("CREATE TABLE IF NOT EXISTS tickets_historico AS SELECT *, datetime('now') AS arquivado_em FROM tickets WHERE 0")
+        await db.execute("CREATE UNIQUE INDEX IF NOT EXISTS tickets_historico_id ON tickets_historico(canal_id)")
+        await db.execute("""CREATE TRIGGER IF NOT EXISTS arquivar_ticket_antes_excluir BEFORE DELETE ON tickets BEGIN
+            INSERT OR IGNORE INTO tickets_historico SELECT *, datetime('now') FROM tickets WHERE canal_id = OLD.canal_id;
+        END""")
         # VIP
         await db.execute("""
         CREATE TABLE IF NOT EXISTS vip_uso (
@@ -231,7 +240,8 @@ async def registrar_venda(
     pagamento,
     data,
     observacao=None,
-    metodo_compra=None
+    metodo_compra=None,
+    ticket_id=None
 ):
     cursor = await db.execute(
         """
@@ -243,9 +253,9 @@ async def registrar_venda(
             pagamento,
             observacao,
             data,
-            metodo_compra
+            metodo_compra, ticket_id
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             user_id,
@@ -255,7 +265,7 @@ async def registrar_venda(
             pagamento,
             observacao,
             data,
-            metodo_compra
+            metodo_compra, ticket_id
         )
     )
 
