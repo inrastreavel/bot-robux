@@ -25,6 +25,10 @@ def ler_avaliacao(titulo, campos):
     if titulo != '⭐ Nova Avaliação':
         return None
     cliente = campos.get('👤 Cliente', '').strip()
+    cliente = cliente.replace("\\<", "<").replace("\\>", ">").strip("` ")
+    link = re.fullmatch(r"\[.*\]\(https://discord\.com/users/(\d{15,20})\)", cliente, re.DOTALL)
+    if link:
+        cliente = link.group(1)
     id_match = re.fullmatch(r'(?:<@!?(\d{15,20})>|`(\d{15,20})`|(\d{15,20}))', cliente)
     quantidade = campos.get('🪙 Robux', '').strip()
     valor = campos.get('💰 Valor', '').strip()
