@@ -37,83 +37,86 @@ async def _finalizar_ticket_com_avaliacao(
     interaction: discord.Interaction,
     view: discord.ui.View,
 ):
+    await interaction.response.defer(ephemeral=True, thinking=True)
     ticket = await buscar_ticket(interaction.channel.id)
     if ticket is None:
-        return await interaction.response.send_message(
+        return await interaction.followup.send(
             "❌ Não foi possível localizar este ticket no banco de dados.",
             ephemeral=True,
         )
 
-    await registrar_fechamento(interaction.channel.id, interaction.user.id)
-
-    cliente_id = int(ticket[1])
-    cliente = await _buscar_cliente(interaction.guild, cliente_id)
-    if cliente is not None:
-        await interaction.channel.set_permissions(
-            cliente,
-            view_channel=True,
-            send_messages=True,
-            attach_files=True,
-            read_message_history=True,
-            add_reactions=True,
+    if not await registrar_fechamento(interaction.channel.id, interaction.user.id):
+        return await interaction.followup.send(
+            "ℹ️ Este ticket já está programado para fechar.", ephemeral=True
         )
 
-    # Mantém o comportamento atual: quem encerrou não continua conversando no ticket.
-    await interaction.channel.set_permissions(
-        interaction.user,
-        send_messages=False,
-    )
-
+    # O prazo fica salvo no banco e independe de avaliação ou reinício do bot.
+    ticket = await buscar_ticket(interaction.channel.id)
+    prazo = int(ticket[15])
+    cliente_id = int(ticket[1])
     eh_suporte = "suporte" in str(ticket[4] or "").casefold()
     titulo = "⭐ Avaliação do Suporte" if eh_suporte else "⭐ Avaliação do Atendimento"
-    texto = (
-        "Seu atendimento de suporte foi finalizado.\n\n"
-        "Conte como foi a experiência com nossa equipe.\n\n"
-        "Escolha uma nota e, se desejar, deixe um comentário."
-        if eh_suporte
-        else "Seu atendimento foi finalizado.\n\n"
-        "Clique no botão abaixo para avaliar o atendimento.\n\n"
-        "Após sua avaliação, este ticket será encerrado automaticamente."
-    )
-
     embed = discord.Embed(
         title=titulo,
-        description=texto,
+        description=(
+            "Seu atendimento foi finalizado.\n\n"
+            "Você pode avaliar nossa equipe, se desejar. A avaliação é opcional.\n\n"
+            f"🔒 Este ticket será apagado automaticamente <t:{prazo}:R>, "
+            "mesmo que você não envie uma avaliação."
+        ),
         color=discord.Color.gold(),
     )
     embed.set_footer(text="Campany • Sua opinião é muito importante ❤️")
 
-    # Atualiza o painel principal e bloqueia ações depois do encerramento.
+    # Não muta a instância persistente compartilhada com outros tickets.
     embed_ticket = interaction.message.embeds[0].copy() if interaction.message.embeds else None
     if embed_ticket is not None:
         linhas = (embed_ticket.description or "").splitlines()
-        status_atualizado = False
         for indice, linha in enumerate(linhas):
             if linha.startswith("📌 **Status:**"):
                 linhas[indice] = "📌 **Status:** 🔴 Fechado"
-                status_atualizado = True
                 break
-        if not status_atualizado:
+        else:
             linhas.append("📌 **Status:** 🔴 Fechado")
         embed_ticket.description = "\n".join(linhas)
         embed_ticket.color = discord.Color.dark_grey()
 
-    for item in view.children:
+    view_fechada = discord.ui.View.from_message(interaction.message, timeout=None)
+    for item in view_fechada.children:
         item.disabled = True
+    try:
+        await interaction.message.edit(embed=embed_ticket, view=view_fechada)
+    except discord.HTTPException:
+        # A falha de edição do painel não cancela o fechamento programado.
+        pass
 
-    await interaction.response.edit_message(
-        embed=embed_ticket,
-        view=view,
-    )
+    try:
+        await interaction.channel.send(
+            content=f"<@{cliente_id}>",
+            embed=embed,
+            view=AvaliacaoView(),
+            allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
+        )
+    except discord.HTTPException:
+        pass
+
+    # Mantém as permissões do fluxo original, sem comprometer o agendamento.
+    try:
+        cliente = await _buscar_cliente(interaction.guild, cliente_id)
+        if cliente is not None:
+            await interaction.channel.set_permissions(
+                cliente, view_channel=True, send_messages=True,
+                attach_files=True, read_message_history=True, add_reactions=True,
+            )
+        overwrite = interaction.channel.overwrites_for(interaction.user)
+        overwrite.send_messages = False
+        await interaction.channel.set_permissions(interaction.user, overwrite=overwrite)
+    except discord.HTTPException:
+        pass
+
     await interaction.followup.send(
-        "✅ Ticket encerrado. Aguardando a avaliação do cliente.",
-        ephemeral=True,
-    )
-    await interaction.channel.send(
-        content=cliente.mention if cliente else f"<@{cliente_id}>",
-        embed=embed,
-        view=AvaliacaoView(),
-        allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
+        "✅ Ticket programado para fechar automaticamente em 1 minuto. "
+        "A avaliação não é obrigatória.", ephemeral=True,
     )
 
 
