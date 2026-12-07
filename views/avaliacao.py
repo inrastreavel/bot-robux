@@ -187,7 +187,8 @@ class ComentarioModal(discord.ui.Modal):
                 ),
                 inline=False,
             )
-            embed.set_footer(text="Campany • Sistema de Avaliações")
+            venda_vinculada = await (await db.execute("SELECT id FROM vendas WHERE ticket_id = ?", (canal_id,))).fetchone()
+            embed.set_footer(text=f"Campany • Sistema de Avaliações | Ticket {canal_id}" if venda_vinculada else "Campany • Sistema de Avaliações")
 
             await registrar_avaliacao(
                 db=db,
