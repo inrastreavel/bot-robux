@@ -1,4 +1,5 @@
 import math
+import logging
 import traceback
 from utils.permissions import is_staff
 from datetime import datetime
@@ -18,6 +19,8 @@ from database.database import (
 )
 from database.ranking import agora_loja
 from database.vip import obter_usos
+
+log = logging.getLogger(__name__)
 
 class RegistrarVenda(discord.ui.Modal, title="💰 Registrar Venda"):
     robux = discord.ui.TextInput(
@@ -130,6 +133,16 @@ class RegistrarVenda(discord.ui.Modal, title="💰 Registrar Venda"):
             )
 
             await db.commit()
+            # A venda já foi confirmada no SQLite. Atualiza o ranking antes de
+            # operações externas (cargos, mensagens do ticket etc.).
+            ranking = interaction.client.get_cog("Ranking")
+            if ranking is not None:
+                try:
+                    await ranking.atualizar_paineis()
+                except Exception:
+                    # Uma falha do painel não invalida uma venda já gravada.
+                    # O ciclo periódico tentará atualizar novamente.
+                    log.exception("Falha ao atualizar ranking após venda %s", venda_id)
             cliente = interaction.guild.get_member(cliente_id)
             usos_vip = await obter_usos(cliente_id)
 
@@ -258,17 +271,13 @@ class RegistrarVenda(discord.ui.Modal, title="💰 Registrar Venda"):
                 title="✅ Venda Finalizada",
                 description=(
                     "A venda foi registrada com sucesso.\n\n"
-                    "Clique em **🔒 Fechar Ticket** para solicitar a avaliação do cliente."
+                    "Clique em **🔒 Fechar Ticket** para fechar em 60 segundos. A avaliação é opcional."
                 ),
                 color=discord.Color.green()
             )
 
             await interaction.channel.send(embed=embed_ticket)
 
-            # Atualiza o painel geral imediatamente, sem depender do ciclo de 1 minuto.
-            ranking = interaction.client.get_cog("Ranking")
-            if ranking is not None:
-                await ranking.atualizar_paineis()
 
         except Exception as e:
 
