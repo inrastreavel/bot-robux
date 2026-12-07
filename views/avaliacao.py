@@ -10,7 +10,7 @@ from database.database import (
     registrar_avaliacao,
     avaliacao_existe,
 )
-from database.tickets import buscar_ticket, fechar_ticket
+from database.tickets import buscar_ticket, fechar_ticket, registrar_fechamento
 
 
 async def _buscar_membro(guild: discord.Guild, user_id: int | None):
@@ -226,17 +226,12 @@ class ComentarioModal(discord.ui.Modal):
                     ephemeral=True,
                 )
             else:
-                # Compatibilidade com tickets fechados antes desta atualização.
-                await fechar_ticket(canal_id)
+                # Tickets antigos também passam pelo arquivamento centralizado.
+                await registrar_fechamento(canal_id, int(fechado_por or interaction.user.id), atraso=5)
                 await interaction.followup.send(
-                    mensagem + "\n\nEste ticket será apagado em **5 segundos**.",
+                    mensagem + "\n\nO ticket será apagado após salvar o transcript.",
                     ephemeral=True,
                 )
-                await asyncio.sleep(5)
-                try:
-                    await interaction.channel.delete(reason="Ticket avaliado pelo cliente")
-                except discord.NotFound:
-                    pass
 
         finally:
             await db.close()
