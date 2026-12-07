@@ -3,13 +3,16 @@ import discord
 import asyncio
 import logging
 from pathlib import Path
-from discord.ext import commands
+from discord.ext import commands, tasks
+from weakref import WeakValueDictionary
 from discord import app_commands
 
 from views.painel import AbrirTicket
 from utils.permissions import is_staff
 from database.configuracoes import obter_configuracoes, salvar_configuracoes
-from database.tickets import buscar_ticket, atualizar_status_ticket
+from database.tickets import (
+    buscar_ticket, atualizar_status_ticket, fechar_ticket, listar_fechamentos_pendentes,
+)
 from utils.ticket_support import PURCHASE_METHODS, eh_anexo_comprovante, mencoes_administracao
 
 
@@ -20,6 +23,59 @@ class Tickets(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
+        self._locks_fechamento = WeakValueDictionary()
+        self._falhas_fechamento = {}
+
+    def _lock_ticket(self, canal_id):
+        lock = self._locks_fechamento.get(canal_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks_fechamento[canal_id] = lock
+        return lock
+
+    async def cog_load(self):
+        self.processar_fechamentos.start()
+
+    def cog_unload(self):
+        self.processar_fechamentos.cancel()
+
+    @tasks.loop(seconds=1)
+    async def processar_fechamentos(self):
+        try:
+            pendentes = await listar_fechamentos_pendentes()
+        except Exception:
+            logger.exception("[TICKETS] Falha ao consultar fechamentos programados.")
+            return
+        for canal_id, prazo in pendentes:
+            agora = asyncio.get_running_loop().time()
+            if self._falhas_fechamento.get(canal_id, 0) > agora:
+                continue
+            async with self._lock_ticket(canal_id):
+                try:
+                    ticket = await buscar_ticket(canal_id)
+                    if ticket is None or ticket[15] != prazo:
+                        self._falhas_fechamento.pop(canal_id, None)
+                        continue
+                    canal = self.bot.get_channel(canal_id)
+                    if canal is None:
+                        canal = await self.bot.fetch_channel(canal_id)
+                    await canal.delete(reason="Fechamento automático do ticket após 1 minuto")
+                except discord.NotFound:
+                    pass  # O canal já foi apagado.
+                except Exception:
+                    self._falhas_fechamento[canal_id] = agora + 15
+                    logger.exception("[TICKETS] Falha ao apagar o ticket %s; tentando novamente.", canal_id)
+                    continue
+                try:
+                    await fechar_ticket(canal_id)
+                    self._falhas_fechamento.pop(canal_id, None)
+                except Exception:
+                    self._falhas_fechamento[canal_id] = agora + 15
+                    logger.exception("[TICKETS] Falha ao limpar o ticket %s do banco.", canal_id)
+
+    @processar_fechamentos.before_loop
+    async def antes_processar_fechamentos(self):
+        await self.bot.wait_until_ready()
 
     @app_commands.command(
         name="painel",
@@ -260,6 +316,10 @@ class Tickets(commands.Cog):
                 "❌ Apenas a equipe pode reabrir tickets.", ephemeral=True
             )
 
+        async with self._lock_ticket(interaction.channel.id):
+            await self._reabrir_ticket(interaction)
+
+    async def _reabrir_ticket(self, interaction: discord.Interaction):
         ticket = await buscar_ticket(interaction.channel.id)
         if ticket is None:
             return await interaction.response.send_message(
@@ -326,6 +386,7 @@ class Tickets(commands.Cog):
             )
 
         await atualizar_status_ticket(interaction.channel.id, "Aguardando")
+        self._falhas_fechamento.pop(interaction.channel.id, None)
         # Restaura a permissão individual retirada de quem fechou o ticket.
         fechado_por = ticket[3]
         if fechado_por:
