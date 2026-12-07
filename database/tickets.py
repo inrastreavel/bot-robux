@@ -106,7 +106,7 @@ async def atualizar_status_ticket(
         return cursor.rowcount > 0
 
 
-async def registrar_fechamento(canal_id: int, staff_id: int):
+async def registrar_fechamento(canal_id: int, staff_id: int, atraso: int = 60):
     """Agenda uma única exclusão, 60 segundos após o fechamento."""
     async with aiosqlite.connect(str(DATABASE)) as db:
         cursor = await db.execute(
@@ -116,7 +116,7 @@ async def registrar_fechamento(canal_id: int, staff_id: int):
                 fechar_em = ?
             WHERE canal_id = ? AND fechar_em IS NULL
             """,
-            (staff_id, ceil(time() + 60), canal_id),
+            (staff_id, ceil(time() + atraso), canal_id),
         )
         await db.commit()
         return cursor.rowcount > 0
