@@ -2,6 +2,8 @@ import asyncio
 import logging
 import re
 import sqlite3
+from config import CANAL_AVALIACOES
+from database.ranking import ler_avaliacao, importar_avaliacoes, FORMATO, FUSO_LOJA
 
 import discord
 from discord import app_commands
@@ -34,7 +36,7 @@ async def montar_ranking(mes=None, automatico=False):
         embed.description = "\n\n".join(linhas)
     else:
         embed.description = "Nenhuma compra registrada neste mês." if mes else "Nenhuma compra registrada."
-    periodo_texto = "Vendas do mês" if mes else "Histórico completo"
+    periodo_texto = "Compras do mês" if mes else "Histórico completo"
     rodape = f"Top 10 por valor gasto • {periodo_texto}"
     if automatico:
         rodape += " • Atualização a cada minuto"
@@ -161,6 +163,62 @@ class Ranking(commands.Cog):
         if not atualizados:
             mensagem += "\nUse `/ranking` ou `/ranking_mes` para publicar um painel."
         await interaction.followup.send(mensagem, ephemeral=True)
+
+    @app_commands.command(name="ranking_importar_avaliacoes", description="Recupera compras antigas do canal de avaliações deste mês.")
+    @app_commands.describe(aplicar="False: simular. True: incluir no ranking após conferir a simulação.", canal="Canal de avaliações de compra (opcional)")
+    async def importar(self, interaction: discord.Interaction, aplicar: bool = False, canal: discord.TextChannel | None = None):
+        if not await is_staff(interaction):
+            return await interaction.response.send_message("Comando reservado à equipe.", ephemeral=True)
+        if interaction.guild is None:
+            return await interaction.response.send_message("Use no servidor.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            if canal is None:
+                canal = interaction.guild.get_channel(CANAL_AVALIACOES)
+                if canal is None:
+                    canal = await interaction.guild.fetch_channel(CANAL_AVALIACOES)
+            if not isinstance(canal, discord.TextChannel) or canal.guild.id != interaction.guild.id:
+                return await interaction.followup.send("Selecione o canal de avaliações de compras deste servidor.", ephemeral=True)
+            inicio = agora_loja().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+            fim = agora_loja()
+            candidatos = []
+            ignorados = 0
+            async with self.lock:
+                async for msg in canal.history(limit=None, after=inicio, before=fim, oldest_first=True):
+                    if msg.author.id != self.bot.user.id:
+                        continue
+                    for embed in msg.embeds:
+                        if embed.title != "⭐ Nova Avaliação":
+                            continue
+                        compra = ler_avaliacao(embed.title, {f.name: f.value for f in embed.fields})
+                        if compra is None:
+                            ignorados += 1
+                            continue
+                        candidatos.append((msg.id, *compra, msg.created_at.astimezone(FUSO_LOJA).strftime(FORMATO)))
+                        break
+                quantidade, robux, centavos = await importar_avaliacoes(candidatos, aplicar)
+            mensagem = (
+                f"**{'Importação concluída' if aplicar else 'Simulação — nenhuma compra importada'}** • {inicio:%m/%Y}\n"
+                f"Avaliações válidas encontradas: **{len(candidatos)}**\n"
+                f"Avaliações sem dados válidos: **{ignorados}**\n"
+                f"Compras das avaliações sem venda correspondente: **{quantidade}**\n"
+                f"Total recuperável: **{robux:,} Robux** • **R$ {formatar_reais(centavos)}**\n"
+                "A correspondência é estimada por cliente, quantidade, valor e proximidade de datas. "
+                "Avaliações não são comprovantes de pagamento; confira os pedidos antes de aplicar. "
+                "A recuperação afeta apenas o ranking."
+            )
+            if aplicar:
+                resultado = await self.atualizar_paineis()
+                mensagem += f"\nPainéis atualizados: **{resultado[0]}**." if resultado else "\nNão foi possível atualizar os painéis agora."
+            else:
+                mensagem += "\nSe os dados estiverem corretos, execute novamente com `aplicar: True`."
+            await interaction.followup.send(mensagem, ephemeral=True)
+        except discord.HTTPException:
+            log.exception("Falha ao ler canal de avaliações")
+            await interaction.followup.send("Confira se o canal existe e se o bot tem permissões Ver canal e Ler histórico de mensagens.", ephemeral=True)
+        except sqlite3.Error:
+            log.exception("Falha ao recuperar avaliações")
+            await interaction.followup.send("Falha no banco ao recuperar avaliações.", ephemeral=True)
 
     @app_commands.command(name="ranking_passado", description="Mostra o top do mês passado ou de outro mês encerrado.")
     @app_commands.describe(mes="Mês opcional no formato MM/AAAA")
