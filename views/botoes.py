@@ -421,16 +421,10 @@ class TicketButtons(discord.ui.View):
                 ephemeral=True
             )
 
-        await fechar_ticket(interaction.channel.id)
-
-        await interaction.response.send_message(
-            "❌ Ticket será fechado em 3 segundos...",
-            ephemeral=True
-        )
-
-        await asyncio.sleep(3)
-
-        await interaction.channel.delete()
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if not await registrar_fechamento(interaction.channel.id, interaction.user.id, atraso=3):
+            return await interaction.followup.send("Ticket já agendado ou não encontrado.", ephemeral=True)
+        await interaction.followup.send("Ticket cancelado. O canal será excluído após salvar o transcript.", ephemeral=True)
 
     @discord.ui.button(
         label="🔒 Fechar Ticket",
