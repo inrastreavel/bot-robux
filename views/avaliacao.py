@@ -106,6 +106,11 @@ class ComentarioModal(discord.ui.Modal):
                 criado_em,
             ) = ticket[:12]
 
+            if str(status).casefold() != "fechado":
+                return await interaction.followup.send(
+                    "❌ O ticket está aberto e ainda não pode ser avaliado.", ephemeral=True,
+                )
+
             if interaction.user.id != int(cliente_id):
                 return await interaction.followup.send(
                     "❌ Somente o cliente que abriu este ticket pode enviar a avaliação.",
@@ -206,8 +211,6 @@ class ComentarioModal(discord.ui.Modal):
                 except discord.HTTPException:
                     enviado = False
 
-            await fechar_ticket(canal_id)
-
             if enviado:
                 mensagem = "❤️ Obrigado pela sua avaliação! Seu feedback foi enviado com sucesso."
             else:
@@ -216,12 +219,23 @@ class ComentarioModal(discord.ui.Modal):
                     "mas a equipe precisa verificar a configuração do canal de avaliações."
                 )
 
-            await interaction.followup.send(
-                mensagem + "\n\nEste ticket será apagado em **5 segundos**.",
-                ephemeral=True,
-            )
-            await asyncio.sleep(5)
-            await interaction.channel.delete(reason="Ticket avaliado pelo cliente")
+            if len(ticket) > 15 and ticket[15] is not None:
+                await interaction.followup.send(
+                    mensagem + "\n\nO ticket será apagado no horário já programado.",
+                    ephemeral=True,
+                )
+            else:
+                # Compatibilidade com tickets fechados antes desta atualização.
+                await fechar_ticket(canal_id)
+                await interaction.followup.send(
+                    mensagem + "\n\nEste ticket será apagado em **5 segundos**.",
+                    ephemeral=True,
+                )
+                await asyncio.sleep(5)
+                try:
+                    await interaction.channel.delete(reason="Ticket avaliado pelo cliente")
+                except discord.NotFound:
+                    pass
 
         finally:
             await db.close()
@@ -304,6 +318,11 @@ class AvaliacaoView(discord.ui.View):
             return await interaction.response.send_message(
                 "❌ Este ticket não está mais disponível para avaliação.",
                 ephemeral=True,
+            )
+
+        if str(ticket[10]).casefold() != "fechado":
+            return await interaction.response.send_message(
+                "❌ O ticket está aberto e ainda não pode ser avaliado.", ephemeral=True,
             )
 
         if interaction.user.id != int(ticket[1]):
