@@ -401,7 +401,7 @@ class ConfigBotView(discord.ui.View):
         ranking = interaction.client.get_cog("Ranking")
         if ranking is None:
             return await interaction.response.send_message("O módulo de ranking está indisponível.", ephemeral=True)
-        await ranking.publicar(interaction)
+        await ranking.publicar(interaction, periodo="mensal")
 
     @discord.ui.button(label="Editar preços da calculadora", emoji="💰", style=discord.ButtonStyle.primary, row=0)
     async def editar_precos(self, interaction: discord.Interaction, button: discord.ui.Button):
