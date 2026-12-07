@@ -69,7 +69,8 @@ async def criar_banco():
     criado_em TEXT,
     metodo_compra TEXT DEFAULT 'Outro',
     robux_gamepass INTEGER DEFAULT 0,
-    vip_use_counted INTEGER DEFAULT 0
+    vip_use_counted INTEGER DEFAULT 0,
+    fechar_em INTEGER DEFAULT NULL
 )
         """)
 
@@ -82,6 +83,8 @@ async def criar_banco():
             await db.execute("ALTER TABLE tickets ADD COLUMN robux_gamepass INTEGER DEFAULT 0")
         if "vip_use_counted" not in colunas_ticket:
             await db.execute("ALTER TABLE tickets ADD COLUMN vip_use_counted INTEGER DEFAULT 0")
+        if "fechar_em" not in colunas_ticket:
+            await db.execute("ALTER TABLE tickets ADD COLUMN fechar_em INTEGER DEFAULT NULL")
         # Os tickets antigos com desconto aplicado já contabilizavam o uso na confirmação.
         await db.execute(
             "UPDATE tickets SET vip_use_counted = 1 WHERE desconto_aplicado = 1 AND vip_use_counted = 0"
