@@ -139,11 +139,11 @@ class ComentarioModal(discord.ui.Modal):
                 title=titulo,
                 description="Uma nova avaliação foi enviada.",
                 color=discord.Color.gold(),
-                timestamp=datetime.now(),
+                timestamp=discord.utils.utcnow(),
             )
             embed.add_field(
                 name="👤 Cliente",
-                value=cliente.mention if cliente else f"`{cliente_id}`",
+                value=f"[{discord.utils.escape_mentions(discord.utils.escape_markdown(interaction.user.display_name))}](https://discord.com/users/{int(cliente_id)})",
                 inline=False,
             )
             embed.add_field(
