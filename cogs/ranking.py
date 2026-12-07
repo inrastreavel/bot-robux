@@ -2,6 +2,7 @@ import asyncio
 import logging
 import re
 import sqlite3
+import time
 from config import CANAL_AVALIACOES
 from database.ranking import ler_avaliacao, importar_avaliacoes, FORMATO, FUSO_LOJA
 
@@ -23,16 +24,42 @@ def formatar_reais(centavos):
     return f"{reais:,}".replace(",", ".") + f",{fracao:02d}"
 
 
-async def montar_ranking(mes=None, automatico=False):
+async def link_perfil(bot, usuario, cache):
+    uid = int(usuario)
+    agora = time.monotonic()
+    pessoa = bot.get_user(uid)
+    if pessoa is not None:
+        nome = pessoa.display_name
+    else:
+        entrada = cache.get(uid)
+        if entrada is not None and entrada[0] > agora:
+            nome = entrada[1]
+        else:
+            try:
+                pessoa = await asyncio.wait_for(bot.fetch_user(uid), timeout=5)
+                nome = pessoa.display_name
+            except (discord.HTTPException, asyncio.TimeoutError):
+                nome = None
+            if len(cache) >= 512:
+                cache.pop(next(iter(cache)))
+            cache[uid] = (agora + (300 if nome else 60), nome)
+    nome = nome or f"Perfil {uid}"
+    nome = " ".join(nome.split())[:80] or f"Perfil {uid}"
+    nome = discord.utils.escape_mentions(discord.utils.escape_markdown(nome))
+    return f"[{nome}](https://discord.com/users/{uid})"
+
+
+async def montar_ranking(mes=None, automatico=False, *, bot, cache):
     resultados = await compradores(mes)
     periodo = mes if mes is not None else "Geral"
     embed = discord.Embed(title=f"🏆 Top compradores • {periodo}", color=discord.Color.gold(), timestamp=agora_loja())
     if resultados:
         linhas = []
-        for posicao, (usuario, robux, centavos, compras) in enumerate(resultados, 1):
+        perfis = await asyncio.gather(*(link_perfil(bot, linha[0], cache) for linha in resultados))
+        for posicao, ((usuario, robux, centavos, compras), perfil) in enumerate(zip(resultados, perfis), 1):
             dinheiro = formatar_reais(centavos)
             quantidade = f"{robux:,}".replace(",", ".")
-            linhas.append(f"**{posicao}.** <@{usuario}>\n{quantidade} Robux • R$ {dinheiro} • {compras} compra(s)")
+            linhas.append(f"**{posicao}.** {perfil}\n{quantidade} Robux • R$ {dinheiro} • {compras} compra(s)")
         embed.description = "\n\n".join(linhas)
     else:
         embed.description = "Nenhuma compra registrada neste mês." if mes else "Nenhuma compra registrada."
@@ -48,6 +75,7 @@ class Ranking(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.lock = asyncio.Lock()
+        self.cache_perfis = {}
 
     async def cog_load(self):
         self.atualizar.start()
@@ -64,7 +92,7 @@ class Ranking(commands.Cog):
             try:
                 paineis = {canal_id: mensagem_id for canal_id, mensagem_id, _ in await paineis_salvos()}
                 mes = agora_loja().strftime("%m/%Y") if periodo == "mensal" else None
-                embed = await montar_ranking(mes, automatico=True)
+                embed = await montar_ranking(mes, automatico=True, bot=self.bot, cache=self.cache_perfis)
                 if canal.id in paineis:
                     try:
                         await canal.get_partial_message(paineis[canal.id]).edit(
@@ -103,7 +131,8 @@ class Ranking(commands.Cog):
                 for canal_id, mensagem_id, periodo in paineis:
                     if periodo not in embeds:
                         embeds[periodo] = await montar_ranking(
-                            mes_atual if periodo == "mensal" else None, automatico=True
+                            mes_atual if periodo == "mensal" else None, automatico=True,
+                            bot=self.bot, cache=self.cache_perfis
                         )
                     try:
                         canal = self.bot.get_partial_messageable(canal_id)
@@ -229,7 +258,7 @@ class Ranking(commands.Cog):
             return await interaction.response.send_message("Informe o mês no formato MM/AAAA.", ephemeral=True)
         if (int(mes[3:]), int(mes[:2])) >= (hoje.year, hoje.month):
             return await interaction.response.send_message("Escolha um mês que já terminou.", ephemeral=True)
-        await interaction.response.send_message(embed=await montar_ranking(mes))
+        await interaction.response.send_message(embed=await montar_ranking(mes, bot=self.bot, cache=self.cache_perfis), allowed_mentions=discord.AllowedMentions.none())
 
 
 async def setup(bot):
