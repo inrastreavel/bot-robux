@@ -3,7 +3,8 @@ import logging
 import re
 import sqlite3
 import time
-from config import CANAL_AVALIACOES
+from config import CANAL_AVALIACOES, GUILD_ID
+from datetime import datetime
 from database.ranking import ler_avaliacao, importar_avaliacoes, FORMATO, FUSO_LOJA
 
 import discord
@@ -61,6 +62,9 @@ async def montar_ranking(mes=None, automatico=False, *, bot, cache):
             quantidade = f"{robux:,}".replace(",", ".")
             linhas.append(f"**{posicao}.** {perfil}\n{quantidade} Robux • R$ {dinheiro} • {compras} compra(s)")
         embed.description = "\n\n".join(linhas)
+        lider = bot.get_user(int(resultados[0][0]))
+        if lider is not None:
+            embed.set_thumbnail(url=lider.display_avatar.url)
     else:
         embed.description = "Nenhuma compra registrada neste mês." if mes else "Nenhuma compra registrada."
     periodo_texto = "Compras do mês" if mes else "Histórico completo"
@@ -76,6 +80,7 @@ class Ranking(commands.Cog):
         self.bot = bot
         self.lock = asyncio.Lock()
         self.cache_perfis = {}
+        self.recuperacao_concluida = False
 
     async def cog_load(self):
         self.atualizar.start()
@@ -117,7 +122,53 @@ class Ranking(commands.Cog):
 
     @tasks.loop(minutes=1)
     async def atualizar(self):
+        if not self.recuperacao_concluida:
+            try:
+                canal = self.bot.get_channel(CANAL_AVALIACOES) or await self.bot.fetch_channel(CANAL_AVALIACOES)
+                if not isinstance(canal, discord.TextChannel) or canal.guild.id != GUILD_ID:
+                    raise ValueError("Canal de avaliações inválido")
+                inicio = datetime(2026, 12, 5, tzinfo=FUSO_LOJA)
+                fim = min(agora_loja(), datetime(2026, 12, 8, tzinfo=FUSO_LOJA))
+                if fim > inicio:
+                    async with self.lock:
+                        candidatos, ignorados, edits = await self.ler_canal(canal, inicio, fim, editar=True)
+                        resultado = await importar_avaliacoes(candidatos, True)
+                    log.info("Recuperação histórica: %s avaliações, %s ignoradas, %s links corrigidos, extras=%s", len(candidatos), ignorados, edits, resultado)
+                self.recuperacao_concluida = True
+            except Exception:
+                log.exception("Falha na recuperação histórica; nova tentativa no próximo ciclo")
         await self.atualizar_paineis()
+
+    async def ler_canal(self, canal, inicio, fim, editar=False):
+        candidatos = []
+        ignorados = edits = 0
+        async for msg in canal.history(limit=None, after=inicio, before=fim, oldest_first=True):
+            if msg.author.id != self.bot.user.id:
+                continue
+            for indice, embed in enumerate(msg.embeds):
+                if embed.title != "⭐ Nova Avaliação":
+                    continue
+                compra = ler_avaliacao(embed.title, {f.name: f.value for f in embed.fields})
+                if compra is None:
+                    ignorados += 1
+                    continue
+                candidatos.append((msg.id, *compra, msg.created_at.astimezone(FUSO_LOJA).strftime(FORMATO)))
+                if editar:
+                    for i, campo in enumerate(embed.fields):
+                        if campo.name == "👤 Cliente" and "https://discord.com/users/" not in campo.value:
+                            perfil = await link_perfil(self.bot, compra[0], self.cache_perfis)
+                            novo = embed.copy()
+                            novo.set_field_at(i, name=campo.name, value=perfil, inline=campo.inline)
+                            embeds = list(msg.embeds)
+                            embeds[indice] = novo
+                            try:
+                                await msg.edit(embeds=embeds, allowed_mentions=discord.AllowedMentions.none())
+                                edits += 1
+                            except discord.HTTPException:
+                                log.warning("Não foi possível editar avaliação %s", msg.id)
+                            break
+                break
+        return candidatos, ignorados, edits
 
     async def atualizar_paineis(self):
         try:
@@ -210,21 +261,8 @@ class Ranking(commands.Cog):
                 return await interaction.followup.send("Selecione o canal de avaliações de compras deste servidor.", ephemeral=True)
             inicio = agora_loja().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
             fim = agora_loja()
-            candidatos = []
-            ignorados = 0
             async with self.lock:
-                async for msg in canal.history(limit=None, after=inicio, before=fim, oldest_first=True):
-                    if msg.author.id != self.bot.user.id:
-                        continue
-                    for embed in msg.embeds:
-                        if embed.title != "⭐ Nova Avaliação":
-                            continue
-                        compra = ler_avaliacao(embed.title, {f.name: f.value for f in embed.fields})
-                        if compra is None:
-                            ignorados += 1
-                            continue
-                        candidatos.append((msg.id, *compra, msg.created_at.astimezone(FUSO_LOJA).strftime(FORMATO)))
-                        break
+                candidatos, ignorados, edits = await self.ler_canal(canal, inicio, fim, editar=aplicar)
                 quantidade, robux, centavos = await importar_avaliacoes(candidatos, aplicar)
             mensagem = (
                 f"**{'Importação concluída' if aplicar else 'Simulação — nenhuma compra importada'}** • {inicio:%m/%Y}\n"
@@ -234,7 +272,7 @@ class Ranking(commands.Cog):
                 f"Total recuperável: **{robux:,} Robux** • **R$ {formatar_reais(centavos)}**\n"
                 "A correspondência é estimada por cliente, quantidade, valor e proximidade de datas. "
                 "Avaliações não são comprovantes de pagamento; confira os pedidos antes de aplicar. "
-                "A recuperação afeta apenas o ranking."
+                "A recuperação afeta o ranking e os cargos de comprador."
             )
             if aplicar:
                 resultado = await self.atualizar_paineis()
