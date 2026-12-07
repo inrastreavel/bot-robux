@@ -41,14 +41,28 @@ async def compradores_do_mes(mes):
     return await compradores(mes)
 
 
+async def resumo_mes(mes):
+    """Todas as vendas do mês, inclusive compradores fora do Top 10."""
+    async with aiosqlite.connect(database.DATABASE) as db:
+        cursor = await db.execute("""
+            SELECT COUNT(*), COUNT(DISTINCT user_id), COALESCE(SUM(robux), 0),
+                   COALESCE(SUM(CAST(ROUND(valor * 100) AS INTEGER)), 0)
+            FROM vendas WHERE substr(data, 4, 7) = ?
+        """, (mes,))
+        return await cursor.fetchone()
+
+
 async def paineis_salvos():
     async with aiosqlite.connect(database.DATABASE) as db:
-        return await (await db.execute("SELECT canal_id, mensagem_id FROM paineis_ranking")).fetchall()
+        return await (await db.execute("SELECT canal_id, mensagem_id, periodo FROM paineis_ranking")).fetchall()
 
 
-async def salvar_painel(canal_id, mensagem_id):
+async def salvar_painel(canal_id, mensagem_id, periodo="geral"):
     async with aiosqlite.connect(database.DATABASE) as db:
-        await db.execute("INSERT OR REPLACE INTO paineis_ranking VALUES (?, ?)", (canal_id, mensagem_id))
+        await db.execute("""
+            INSERT INTO paineis_ranking(canal_id, mensagem_id, periodo) VALUES (?, ?, ?)
+            ON CONFLICT(canal_id) DO UPDATE SET mensagem_id=excluded.mensagem_id, periodo=excluded.periodo
+        """, (canal_id, mensagem_id, periodo))
         await db.commit()
 
 
