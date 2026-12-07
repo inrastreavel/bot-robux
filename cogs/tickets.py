@@ -16,6 +16,8 @@ from database.tickets import (
 from utils.ticket_support import PURCHASE_METHODS, eh_anexo_comprovante, mencoes_administracao
 
 
+from utils.transcript import arquivar_ticket
+
 logger = logging.getLogger(__name__)
 
 
@@ -59,7 +61,13 @@ class Tickets(commands.Cog):
                     canal = self.bot.get_channel(canal_id)
                     if canal is None:
                         canal = await self.bot.fetch_channel(canal_id)
-                    await canal.delete(reason="Fechamento automático do ticket após 1 minuto")
+                    try:
+                        await arquivar_ticket(canal, ticket)
+                    except Exception:
+                        self._falhas_fechamento[canal_id] = asyncio.get_running_loop().time() + 60
+                        logger.exception("[TRANSCRIPT] Falha no ticket %s; canal preservado para nova tentativa.", canal_id)
+                        continue
+                    await canal.delete(reason="Fechamento automático após arquivamento do transcript")
                 except discord.NotFound:
                     pass  # O canal já foi apagado.
                 except Exception:
