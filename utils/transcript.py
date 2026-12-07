@@ -138,16 +138,22 @@ async def arquivar_ticket(channel, ticket):
         embed = discord.Embed(title='📁 Transcript de ticket', color=discord.Color.gold(), description=f'Canal: {discord.utils.escape_markdown(channel.name)}\nID do ticket: `{channel.id}`\nCliente: <@{ticket[1]}> (`{ticket[1]}`)\nCategoria: {ticket[4]}\nRobux no ticket: {ticket[5]}\nValor informado: R$ {float(ticket[6] or 0):.2f}\nMensagens: {count} • Anexos: {files}')
         mentions = discord.AllowedMentions.none()
         if parts == 1:
-            with discord.File(archive) as file:
+            file = discord.File(archive)
+            try:
                 receipt = await dest.send(embed=embed, file=file, allowed_mentions=mentions)
+            finally:
+                file.close()
         else:
             # Partes binárias ordenadas; preserva todos os bytes mesmo acima do limite do Discord.
             with archive.open('rb') as source:
                 for idx in range(1, parts + 1):
                     part = root / f'{archive.name}.{idx:04d}'
                     part.write_bytes(source.read(limit))
-                    with discord.File(part) as file:
+                    file = discord.File(part)
+                    try:
                         await dest.send(content=f'Ticket `{channel.id}` — parte {idx}/{parts}', file=file, allowed_mentions=mentions)
+                    finally:
+                        file.close()
                     part.unlink()
             receipt = await dest.send(embed=embed, content=f'Arquivo dividido em {parts} partes. Baixe todas e una em ordem binária (Windows: `copy /b "ticket-{channel.id}.zip.0001"+"ticket-{channel.id}.zip.0002"+... "ticket-{channel.id}.zip"`, incluindo todas as partes). Depois extraia o ZIP e abra transcript.html.', allowed_mentions=mentions)
         async with aiosqlite.connect(str(DATABASE)) as db:
