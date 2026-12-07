@@ -137,7 +137,7 @@ class Ranking(commands.Cog):
                 canal = self.bot.get_channel(CANAL_AVALIACOES) or await self.bot.fetch_channel(CANAL_AVALIACOES)
                 if not isinstance(canal, discord.TextChannel) or canal.guild.id != GUILD_ID:
                     raise ValueError("Canal de avaliações inválido")
-                inicio = datetime(2026, 12, 5, tzinfo=FUSO_LOJA)
+                inicio = datetime(2026, 12, 1, tzinfo=FUSO_LOJA)
                 fim = min(agora_loja(), datetime(2026, 12, 8, tzinfo=FUSO_LOJA))
                 if fim > inicio:
                     async with self.lock_recuperacao:
@@ -166,7 +166,9 @@ class Ranking(commands.Cog):
                 if compra is None:
                     ignorados += 1
                     continue
-                candidatos.append((msg.id, *compra, msg.created_at.astimezone(FUSO_LOJA).strftime(FORMATO)))
+                # Avaliações novas vinculadas a venda já persistida não são uma segunda venda.
+                if not re.search(r"\| Ticket \d+$", embed.footer.text or ""):
+                    candidatos.append((msg.id, *compra, msg.created_at.astimezone(FUSO_LOJA).strftime(FORMATO)))
                 if editar:
                     for i, campo in enumerate(embed.fields):
                         if campo.name == "👤 Cliente" and "https://discord.com/users/" not in campo.value:
@@ -259,6 +261,40 @@ class Ranking(commands.Cog):
         if not atualizados:
             mensagem += "\nUse `/ranking` ou `/ranking_mes` para publicar um painel."
         await interaction.followup.send(mensagem, ephemeral=True)
+
+    @app_commands.command(name="ranking_adicionar", description="Recupera uma venda confirmada ausente do banco.")
+    @app_commands.describe(ticket_id="ID original do ticket", data="Data real: DD/MM/AAAA HH:MM")
+    async def adicionar(self, interaction: discord.Interaction, cliente: discord.User, robux: int, valor: float, ticket_id: str, data: str):
+        if not interaction.guild or not interaction.user.guild_permissions.administrator:
+            return await interaction.response.send_message("Apenas administradores.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True)
+        from database.database import get_db, registrar_venda, adicionar_cliente, atualizar_cliente, adicionar_staff, atualizar_staff
+        import math
+        try:
+            dt = datetime.strptime(data, FORMATO).replace(tzinfo=FUSO_LOJA)
+            if dt > agora_loja() or not ticket_id.isdecimal() or not 15 <= len(ticket_id) <= 19 or int(ticket_id) >= 2**63 or robux <= 0 or not math.isfinite(valor) or valor <= 0:
+                raise ValueError()
+            data = dt.strftime(FORMATO)
+        except ValueError:
+            return await interaction.followup.send("Confira ID, data, Robux e valor pago.", ephemeral=True)
+        db = await get_db()
+        try:
+            await db.execute("BEGIN IMMEDIATE")
+            existente = await (await db.execute("SELECT id FROM vendas WHERE ticket_id = ? OR (ticket_id IS NULL AND user_id = ? AND robux = ? AND ROUND(valor*100) = ? AND substr(data,1,10) = ?)", (int(ticket_id), cliente.id, robux, round(valor*100), data[:10]))).fetchone()
+            if existente:
+                return await interaction.followup.send(f"Venda #{existente[0]} já registrada ou possível duplicata antiga. Confira antes de importar.", ephemeral=True)
+            await adicionar_cliente(db, cliente.id, cliente.display_name)
+            await adicionar_staff(db, interaction.user.id, interaction.user.display_name)
+            venda = await registrar_venda(db, cliente.id, interaction.user.id, valor, robux, "Recuperado", data, "Recuperação administrativa", ticket_id=int(ticket_id))
+            await atualizar_cliente(db, cliente.id, valor, robux, data)
+            await atualizar_staff(db, interaction.user.id, valor, robux)
+            await db.commit()
+        except Exception:
+            log.exception("Erro na recuperação manual")
+            return await interaction.followup.send("Falha ao salvar; confira os logs.", ephemeral=True)
+        finally:
+            await db.close()
+        await interaction.followup.send(f"Venda #{venda} salva para {cliente.mention}. Ranking e cargos serão sincronizados automaticamente.", ephemeral=True)
 
     @app_commands.command(name="ranking_importar_avaliacoes", description="Recupera compras antigas do canal de avaliações deste mês.")
     @app_commands.describe(aplicar="False: simular. True: incluir no ranking após conferir a simulação.", canal="Canal de avaliações de compra (opcional)")
