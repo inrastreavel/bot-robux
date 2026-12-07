@@ -46,15 +46,19 @@ class Ranking(commands.Cog):
         self.atualizar.cancel()
 
     async def publicar(self, interaction):
+        if interaction.guild is None or not isinstance(interaction.channel, (discord.TextChannel, discord.Thread)):
+            return await interaction.response.send_message("Use este comando em um canal de texto do servidor.", ephemeral=True)
         await interaction.response.defer(ephemeral=True)
         canal = interaction.channel
         async with self.lock:
-            paineis = dict(await paineis_salvos())
-            embed = await montar_ranking()
             try:
+                paineis = dict(await paineis_salvos())
+                embed = await montar_ranking()
                 if canal.id in paineis:
                     try:
-                        await canal.get_partial_message(paineis[canal.id]).edit(embed=embed)
+                        await canal.get_partial_message(paineis[canal.id]).edit(
+                            embed=embed, allowed_mentions=discord.AllowedMentions.none()
+                        )
                         return await interaction.followup.send("Painel deste canal atualizado.", ephemeral=True)
                     except discord.NotFound:
                         pass
@@ -66,6 +70,9 @@ class Ranking(commands.Cog):
                     raise
             except discord.HTTPException:
                 return await interaction.followup.send("Confira as permissões do bot para ver o canal, enviar mensagens e inserir links.", ephemeral=True)
+            except sqlite3.Error:
+                log.exception("Falha ao salvar ou consultar painel de ranking")
+                return await interaction.followup.send("Não foi possível salvar o painel no banco de dados.", ephemeral=True)
         await interaction.followup.send("Painel de compradores publicado neste canal.", ephemeral=True)
 
     @tasks.loop(minutes=1)
@@ -82,7 +89,9 @@ class Ranking(commands.Cog):
                 for canal_id, mensagem_id in paineis:
                     try:
                         canal = self.bot.get_partial_messageable(canal_id)
-                        await canal.get_partial_message(mensagem_id).edit(embed=embed)
+                        await canal.get_partial_message(mensagem_id).edit(
+                            embed=embed, allowed_mentions=discord.AllowedMentions.none()
+                        )
                     except discord.NotFound:
                         await esquecer_painel(canal_id, mensagem_id)
                     except discord.HTTPException:
@@ -94,11 +103,11 @@ class Ranking(commands.Cog):
     async def aguardar_discord(self):
         await self.bot.wait_until_ready()
 
-    @app_commands.command(name="ranking", description="Mostra o top de compradores de todo o histórico.")
+    @app_commands.command(name="ranking", description="Publica ou atualiza o painel automático de compradores neste canal.")
     async def ranking(self, interaction: discord.Interaction):
         if not await is_staff(interaction):
             return await interaction.response.send_message("Comando reservado à equipe.", ephemeral=True)
-        await interaction.response.send_message(embed=await montar_ranking())
+        await self.publicar(interaction)
 
     @app_commands.command(name="ranking_mes", description="Mostra o top de compradores do mês atual.")
     async def ranking_mes(self, interaction: discord.Interaction):
