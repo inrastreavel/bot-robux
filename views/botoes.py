@@ -37,13 +37,17 @@ async def _finalizar_ticket_com_avaliacao(
     interaction: discord.Interaction,
     view: discord.ui.View,
 ):
-    await interaction.response.defer(ephemeral=True, thinking=True)
+    if not interaction.response.is_done():
+        await interaction.response.defer(ephemeral=True, thinking=True)
     ticket = await buscar_ticket(interaction.channel.id)
     if ticket is None:
         return await interaction.followup.send(
             "❌ Não foi possível localizar este ticket no banco de dados.",
             ephemeral=True,
         )
+
+    if "suporte" not in str(ticket[4] or "").casefold() and str(ticket[10]).casefold() not in ("finalizado", "fechado"):
+        return await interaction.followup.send("Confirme a venda antes de fechar, ou use Não Cliente para cancelar.", ephemeral=True)
 
     if not await registrar_fechamento(interaction.channel.id, interaction.user.id):
         return await interaction.followup.send(
@@ -69,7 +73,7 @@ async def _finalizar_ticket_com_avaliacao(
     embed.set_footer(text="Campany • Sua opinião é muito importante ❤️")
 
     # Não muta a instância persistente compartilhada com outros tickets.
-    embed_ticket = interaction.message.embeds[0].copy() if interaction.message.embeds else None
+    embed_ticket = interaction.message.embeds[0].copy() if interaction.message and interaction.message.embeds else None
     if embed_ticket is not None:
         linhas = (embed_ticket.description or "").splitlines()
         for indice, linha in enumerate(linhas):
@@ -81,11 +85,12 @@ async def _finalizar_ticket_com_avaliacao(
         embed_ticket.description = "\n".join(linhas)
         embed_ticket.color = discord.Color.dark_grey()
 
-    view_fechada = discord.ui.View.from_message(interaction.message, timeout=None)
+    view_fechada = discord.ui.View.from_message(interaction.message, timeout=None) if interaction.message else discord.ui.View(timeout=None)
     for item in view_fechada.children:
         item.disabled = True
     try:
-        await interaction.message.edit(embed=embed_ticket, view=view_fechada)
+        if interaction.message:
+            await interaction.message.edit(embed=embed_ticket, view=view_fechada)
     except discord.HTTPException:
         # A falha de edição do painel não cancela o fechamento programado.
         pass
@@ -442,6 +447,9 @@ class TicketButtons(discord.ui.View):
                 "❌ Apenas a Staff pode fechar tickets.",
                 ephemeral=True,
             )
+        ticket = await buscar_ticket(interaction.channel.id)
+        if ticket and str(ticket[10]).casefold() not in ("finalizado", "fechado"):
+            return await interaction.response.send_modal(RegistrarVenda(robux=ticket[5], valor=ticket[6], fechar_apos=True))
         await _finalizar_ticket_com_avaliacao(interaction, self)
 
 
