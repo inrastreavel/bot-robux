@@ -81,12 +81,15 @@ class Ranking(commands.Cog):
         self.lock = asyncio.Lock()
         self.cache_perfis = {}
         self.recuperacao_concluida = False
+        self.lock_recuperacao = asyncio.Lock()
 
     async def cog_load(self):
         self.atualizar.start()
+        self.recuperar_historico.start()
 
     def cog_unload(self):
         self.atualizar.cancel()
+        self.recuperar_historico.cancel()
 
     async def publicar(self, interaction, periodo="geral"):
         if interaction.guild is None or not isinstance(interaction.channel, (discord.TextChannel, discord.Thread)):
@@ -122,6 +125,13 @@ class Ranking(commands.Cog):
 
     @tasks.loop(minutes=1)
     async def atualizar(self):
+        try:
+            await asyncio.wait_for(self.atualizar_paineis(), timeout=45)
+        except Exception:
+            log.exception("Falha na atualização automática do ranking")
+
+    @tasks.loop(minutes=1)
+    async def recuperar_historico(self):
         if not self.recuperacao_concluida:
             try:
                 canal = self.bot.get_channel(CANAL_AVALIACOES) or await self.bot.fetch_channel(CANAL_AVALIACOES)
@@ -130,14 +140,18 @@ class Ranking(commands.Cog):
                 inicio = datetime(2026, 12, 5, tzinfo=FUSO_LOJA)
                 fim = min(agora_loja(), datetime(2026, 12, 8, tzinfo=FUSO_LOJA))
                 if fim > inicio:
-                    async with self.lock:
-                        candidatos, ignorados, edits = await self.ler_canal(canal, inicio, fim, editar=True)
+                    async with self.lock_recuperacao:
+                        candidatos, ignorados, _ = await self.ler_canal(canal, inicio, fim, editar=False)
                         resultado = await importar_avaliacoes(candidatos, True)
+                        self.recuperacao_concluida = True
+                        _, _, edits = await self.ler_canal(canal, inicio, fim, editar=True)
                     log.info("Recuperação histórica: %s avaliações, %s ignoradas, %s links corrigidos, extras=%s", len(candidatos), ignorados, edits, resultado)
                 self.recuperacao_concluida = True
             except Exception:
                 log.exception("Falha na recuperação histórica; nova tentativa no próximo ciclo")
-        await self.atualizar_paineis()
+    @recuperar_historico.before_loop
+    async def aguardar_recuperacao(self):
+        await self.bot.wait_until_ready()
 
     async def ler_canal(self, canal, inicio, fim, editar=False):
         candidatos = []
@@ -225,11 +239,13 @@ class Ranking(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         mes = agora_loja().strftime("%m/%Y")
         try:
-            vendas, clientes, robux, centavos = await resumo_mes(mes)
-            resultado = await self.atualizar_paineis()
-        except sqlite3.Error:
+            vendas, clientes, robux, centavos = await asyncio.wait_for(resumo_mes(mes), timeout=20)
+            resultado = await asyncio.wait_for(self.atualizar_paineis(), timeout=25)
+        except asyncio.TimeoutError:
+            return await interaction.followup.send("O ranking está ocupado ou o Discord demorou a responder. A atualização automática continuará; tente novamente em instantes.", ephemeral=True)
+        except Exception as exc:
             log.exception("Falha ao recalcular ranking")
-            return await interaction.followup.send("Falha ao consultar o banco de vendas.", ephemeral=True)
+            return await interaction.followup.send(f"Falha ao atualizar ranking ({type(exc).__name__}). Confira o console.", ephemeral=True)
         if resultado is None:
             return await interaction.followup.send("Vendas consultadas, mas houve uma falha no banco ao atualizar os painéis.", ephemeral=True)
         atualizados, falhas = resultado
@@ -261,8 +277,10 @@ class Ranking(commands.Cog):
                 return await interaction.followup.send("Selecione o canal de avaliações de compras deste servidor.", ephemeral=True)
             inicio = agora_loja().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
             fim = agora_loja()
-            async with self.lock:
-                candidatos, ignorados, edits = await self.ler_canal(canal, inicio, fim, editar=aplicar)
+            if self.lock_recuperacao.locked():
+                return await interaction.followup.send("A recuperação automática está em andamento. O ranking continua independente.", ephemeral=True)
+            async with self.lock_recuperacao:
+                candidatos, ignorados, edits = await asyncio.wait_for(self.ler_canal(canal, inicio, fim, editar=False), timeout=90)
                 quantidade, robux, centavos = await importar_avaliacoes(candidatos, aplicar)
             mensagem = (
                 f"**{'Importação concluída' if aplicar else 'Simulação — nenhuma compra importada'}** • {inicio:%m/%Y}\n"
@@ -275,11 +293,13 @@ class Ranking(commands.Cog):
                 "A recuperação afeta o ranking e os cargos de comprador."
             )
             if aplicar:
-                resultado = await self.atualizar_paineis()
+                resultado = await asyncio.wait_for(self.atualizar_paineis(), timeout=25)
                 mensagem += f"\nPainéis atualizados: **{resultado[0]}**." if resultado else "\nNão foi possível atualizar os painéis agora."
             else:
                 mensagem += "\nSe os dados estiverem corretos, execute novamente com `aplicar: True`."
             await interaction.followup.send(mensagem, ephemeral=True)
+        except asyncio.TimeoutError:
+            await interaction.followup.send("A atualização demorou demais. Confira o ranking automático e o console.", ephemeral=True)
         except discord.HTTPException:
             log.exception("Falha ao ler canal de avaliações")
             await interaction.followup.send("Confira se o canal existe e se o bot tem permissões Ver canal e Ler histórico de mensagens.", ephemeral=True)
