@@ -59,3 +59,24 @@ async def registrar_uso(user_id: int, limite: int | None = None) -> bool:
             )
         await db.commit()
         return True
+
+
+async def ajustar_usos(user_id: int, delta: int) -> tuple[int, int]:
+    """Ajusta os usos consumidos do mês atual, sem valores negativos."""
+    mes = mes_atual()
+    async with aiosqlite.connect(str(DATABASE)) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cursor = await db.execute(
+            "SELECT usos FROM vip_uso WHERE user_id = ? AND mes = ?",
+            (user_id, mes),
+        )
+        row = await cursor.fetchone()
+        anterior = int(row[0]) if row else 0
+        atual = max(0, anterior + int(delta))
+        await db.execute(
+            "INSERT INTO vip_uso(user_id, mes, usos) VALUES (?, ?, ?) "
+            "ON CONFLICT(user_id, mes) DO UPDATE SET usos = excluded.usos",
+            (user_id, mes, atual),
+        )
+        await db.commit()
+        return anterior, atual
