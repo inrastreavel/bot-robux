@@ -47,7 +47,7 @@ class CalculadoraRobux(discord.ui.Modal, title="🧮 Calculadora de Robux • Gr
                 "Grupo",
                 quantidade,
                 float(valor_base),
-                vip_uso_texto=f"Você utilizou **{usos}/{limite}** descontos VIP neste mês. Deseja gastar um uso nesta compra?",
+                vip_uso_texto=f"Você utilizou **{usos}/{limite}** descontos VIP neste mês. Deseja simular o valor com desconto? O uso só será contabilizado ao abrir o ticket.",
                 config=config,
             )
             return await interaction.response.send_message(
