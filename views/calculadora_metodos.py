@@ -3,7 +3,7 @@ import asyncio
 import discord
 
 from database.configuracoes import obter_configuracoes
-from database.vip import obter_usos, registrar_uso
+from database.vip import obter_usos
 from utils.calculos_robux import (
     calcular_desconto_vip,
     calcular_gamepass,
@@ -49,8 +49,9 @@ def criar_embed_resultado(
         embed.add_field(name="Taxa aplicada", value="Tabela de compra por Grupo", inline=False)
 
     if desconto_aplicado:
-        embed.add_field(name="👑 Desconto VIP aplicado", value=f"-{formatar_reais(desconto)}", inline=True)
+        embed.add_field(name="👑 Desconto VIP simulado", value=f"-{formatar_reais(desconto)}", inline=True)
         embed.add_field(name="Valor sem desconto", value=formatar_reais(valor_base), inline=True)
+        embed.add_field(name="Uso VIP", value="Nenhum uso foi gasto. Será contabilizado apenas ao abrir o ticket.", inline=False)
     elif vip_uso_texto:
         embed.add_field(name="👑 Benefício VIP", value=vip_uso_texto, inline=False)
 
@@ -86,7 +87,7 @@ class MetodoCompraView(discord.ui.View):
 
 
 class EscolherDescontoVIPView(discord.ui.View):
-    """Pergunta ao VIP se deseja gastar um dos usos mensais no cálculo atual."""
+    """Simula o desconto; o uso é contabilizado somente na abertura do ticket."""
 
     def __init__(self, user_id: int, quantidade: int, valor_base, config: dict):
         super().__init__(timeout=180)
@@ -119,9 +120,8 @@ class EscolherDescontoVIPView(discord.ui.View):
             await interaction.response.defer()
 
             limite = int(self.config.get("vip_uses_per_month", 2))
-            reservado = await registrar_uso(interaction.user.id, limite=limite)
-            if not reservado:
-                usos = await obter_usos(interaction.user.id)
+            usos = await obter_usos(interaction.user.id)
+            if usos >= limite:
                 button.disabled = True
                 self._processado = False
                 if self.nao_button:
@@ -155,7 +155,7 @@ class EscolherDescontoVIPView(discord.ui.View):
                     desconto=desconto,
                     metodo="Grupo",
                     robux_gamepass=0,
-                    vip_use_counted=True,
+                    vip_use_counted=False,
                 ),
             )
 
@@ -229,7 +229,7 @@ class QuantidadeRobuxModal(discord.ui.Modal):
             if vip:
                 usos = await obter_usos(interaction.user.id)
                 limite = int(config.get("vip_uses_per_month", 2))
-                texto = f"Você utilizou **{usos}/{limite}** descontos VIP neste mês. Deseja gastar um uso nesta compra?"
+                texto = f"Você utilizou **{usos}/{limite}** descontos VIP neste mês. Deseja simular o valor com desconto? O uso só será contabilizado ao abrir o ticket."
                 embed = criar_embed_resultado(
                     "Grupo",
                     quantidade,
