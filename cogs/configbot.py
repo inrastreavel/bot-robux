@@ -5,6 +5,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from database.configuracoes import obter_configuracoes, salvar_configuracoes
+from database.vip import obter_usos, ajustar_usos, mes_atual
 
 
 EDITABLE_FIELDS = {
@@ -390,6 +391,68 @@ class ConfigurarPixModal(discord.ui.Modal, title="Configurar chaves PIX"):
         )
 
 
+class AjustarUsosVIPModal(discord.ui.Modal, title="Ajustar usos VIP"):
+    operacao = discord.ui.TextInput(
+        label="Operação: adicionar ou remover",
+        placeholder="adicionar = gastar | remover = devolver",
+        required=True, max_length=10,
+    )
+    quantidade = discord.ui.TextInput(
+        label="Quantidade de usos consumidos",
+        default="1", required=True, max_length=6,
+    )
+
+    def __init__(self, user_id: int):
+        super().__init__()
+        self.user_id = user_id
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not somente_admin(interaction):
+            return await interaction.response.send_message("❌ Apenas administradores podem alterar os usos VIP.", ephemeral=True)
+        operacao = str(self.operacao.value).strip().casefold()
+        if operacao not in {"adicionar", "remover"}:
+            return await interaction.response.send_message("❌ Digite adicionar ou remover.", ephemeral=True)
+        try:
+            quantidade = int(str(self.quantidade.value).strip())
+            if quantidade < 1 or quantidade > 999999:
+                raise ValueError
+        except ValueError:
+            return await interaction.response.send_message("❌ Digite uma quantidade inteira positiva.", ephemeral=True)
+        config = await obter_configuracoes()
+        limite = max(0, int(config.get("vip_uses_per_month", 2)))
+        delta = quantidade if operacao == "adicionar" else -quantidade
+        anterior, atual = await ajustar_usos(self.user_id, delta)
+        await interaction.response.send_message(
+            f"✅ Usos VIP atualizados para <@{self.user_id}> — mês {mes_atual()}.\n"
+            f"**Antes:** {anterior}/{limite} utilizados\n"
+            f"**Agora:** {atual}/{limite} utilizados\n"
+            f"**Disponíveis:** {max(0, limite-atual)}",
+            ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+
+class GerenciarUsosVIPView(discord.ui.View):
+    def __init__(self, admin_id: int):
+        super().__init__(timeout=180)
+        self.admin_id = admin_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.admin_id or not somente_admin(interaction):
+            await interaction.response.send_message("❌ Somente o administrador que abriu este painel pode utilizá-lo.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.select(cls=discord.ui.UserSelect, placeholder="Pesquise pelo usuário do Discord", min_values=1, max_values=1)
+    async def selecionar_usuario(self, interaction: discord.Interaction, select: discord.ui.UserSelect):
+        usuario = select.values[0]
+        config = await obter_configuracoes()
+        limite = max(0, int(config.get("vip_uses_per_month", 2)))
+        usos = await obter_usos(usuario.id)
+        modal = AjustarUsosVIPModal(usuario.id)
+        modal.title = f"VIP: {usos}/{limite} usados"[:45]
+        await interaction.response.send_modal(modal)
+
+
 class ConfigBotView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=300)
@@ -446,6 +509,16 @@ class ConfigBotView(discord.ui.View):
         modal.vip.default = str(config.get("vip_role_id", 0))
         await interaction.response.send_modal(modal)
 
+
+    @discord.ui.button(label="Gerenciar usos VIP", emoji="👑", style=discord.ButtonStyle.primary, row=2)
+    async def gerenciar_usos_vip(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not somente_admin(interaction):
+            return await interaction.response.send_message("❌ Apenas administradores podem alterar os usos VIP.", ephemeral=True)
+        await interaction.response.send_message(
+            "Selecione a conta do Discord para ajustar os usos VIP do mês atual.\n"
+            "**Adicionar:** aumenta os usos consumidos. **Remover:** devolve usos ao cliente.",
+            view=GerenciarUsosVIPView(interaction.user.id), ephemeral=True,
+        )
 
     @discord.ui.button(label="Configurar cargos dos tickets", emoji="🔔", style=discord.ButtonStyle.secondary, row=3)
     async def cargos_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
