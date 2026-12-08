@@ -18,6 +18,7 @@ from database.database import (
 )
 from database.ranking import agora_loja
 from database.vip import obter_usos
+from database.configuracoes import obter_configuracoes
 
 log = logging.getLogger(__name__)
 
@@ -156,6 +157,7 @@ class RegistrarVenda(discord.ui.Modal, title="💰 Registrar Venda"):
                     log.exception("Falha ao atualizar ranking após venda %s", venda_id)
             cliente = interaction.guild.get_member(cliente_id)
             usos_vip = await obter_usos(cliente_id)
+            limite_vip = max(0, int((await obter_configuracoes()).get("vip_uses_per_month", 2)))
 
             # Usa exatamente o histórico geral do ranking, incluindo compras recuperadas.
             aviso_cargo = None
@@ -200,7 +202,7 @@ class RegistrarVenda(discord.ui.Modal, title="💰 Registrar Venda"):
 
             embed.add_field(
                 name="👑 VIP",
-                value=f"{usos_vip}/2 utilizado(s)",
+                value=f"{usos_vip}/{limite_vip} utilizado(s)",
                 inline=True
             )
 
