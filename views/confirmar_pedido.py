@@ -2,7 +2,7 @@ import discord
 
 from database.configuracoes import obter_configuracoes
 from database.tickets import criar_ticket
-from database.vip import registrar_uso
+from database.vip import obter_usos
 from utils.calculos_robux import formatar_reais, formatar_robux
 from utils.ticket_support import (
     enviar_pix_automatico,
@@ -11,6 +11,10 @@ from utils.ticket_support import (
 )
 from views.botoes import TicketButtons
 from views.tutorial_gamepass import TutorialGamepassTicketButton
+
+
+# Impede que duas simulações do mesmo cliente abram pedidos simultaneamente.
+_pedidos_em_abertura = set()
 
 
 class ConfirmarPedido(discord.ui.View):
@@ -34,9 +38,16 @@ class ConfirmarPedido(discord.ui.View):
         self.metodo = metodo
         self.robux_gamepass = int(robux_gamepass or 0)
         self.vip_use_counted = bool(vip_use_counted)
+        self._finalizado = False
 
     @discord.ui.button(label="✅ Confirmar Pedido", style=discord.ButtonStyle.green)
     async def confirmar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        chave = (interaction.guild_id, interaction.user.id)
+        if self._finalizado or chave in _pedidos_em_abertura:
+            return await interaction.response.send_message("⚠️ Este pedido já foi processado ou está sendo aberto.", ephemeral=True)
+        _pedidos_em_abertura.add(chave)
+        canal = None
+        ticket_salvo = False
         try:
             if not interaction.guild or not isinstance(interaction.user, discord.Member):
                 return await interaction.response.send_message("❌ Este pedido precisa ser confirmado dentro do servidor.", ephemeral=True)
@@ -70,18 +81,19 @@ class ConfirmarPedido(discord.ui.View):
                         ephemeral=True,
                     )
 
-            # Compatibilidade com pedidos antigos que ainda cheguem sem a reserva.
-            # No fluxo novo, o uso já foi contabilizado quando o cliente clicou em "Usar VIP".
-            if self.metodo == "Grupo" and self.desconto_aplicado and not self.vip_use_counted:
-                limite = int(config.get("vip_uses_per_month", 2))
-                reservado = await registrar_uso(interaction.user.id, limite=limite)
-                if not reservado:
+            # A simulação não reserva usos. Revalidamos o cargo e o limite antes de abrir.
+            limite = max(0, int(config.get("vip_uses_per_month", 2)))
+            if self.metodo == "Grupo" and self.desconto_aplicado:
+                cargo_vip = interaction.guild.get_role(int(config.get("vip_role_id", 0) or 0))
+                if not cargo_vip or cargo_vip not in interaction.user.roles:
+                    return await interaction.response.send_message("❌ Você não possui mais o cargo VIP. Refaça o cálculo sem desconto.", ephemeral=True)
+                if await obter_usos(interaction.user.id) >= limite:
                     return await interaction.response.send_message(
                         f"❌ Você já utilizou os {limite} descontos VIP deste mês. Refaça o cálculo sem desconto.",
                         ephemeral=True,
                     )
-                self.vip_use_counted = True
 
+            await interaction.response.defer()
             overwrites = await montar_overwrites_ticket(interaction.guild, interaction.user, config)
             canal = await interaction.guild.create_text_channel(
                 name=f"pedido-{interaction.user.name}"[:90],
@@ -125,7 +137,7 @@ class ConfirmarPedido(discord.ui.View):
             if self.metodo == "Gamepass":
                 ticket_view.add_item(TutorialGamepassTicketButton())
 
-            await criar_ticket(
+            ticket_salvo = await criar_ticket(
                 canal_id=canal.id,
                 user_id=interaction.user.id,
                 categoria="🛒 Compra de Robux",
@@ -136,8 +148,17 @@ class ConfirmarPedido(discord.ui.View):
                 desconto_aplicado=self.desconto_aplicado,
                 metodo_compra=self.metodo,
                 robux_gamepass=self.robux_gamepass,
-                vip_use_counted=self.vip_use_counted,
+                vip_use_counted=False,
+                limite_vip=limite,
             )
+            if not ticket_salvo:
+                await canal.delete(reason="Limite VIP atingido durante a confirmação")
+                canal = None
+                return await interaction.followup.send(
+                    "❌ O limite VIP foi atingido enquanto o pedido era aberto. Nenhum uso adicional foi contabilizado.", ephemeral=True
+                )
+            self._finalizado = True
+            self.vip_use_counted = bool(self.metodo == "Grupo" and self.desconto_aplicado)
 
             mencoes, allowed_mentions = montar_mencoes_abertura(interaction.guild, interaction.user, config)
             await canal.send(content=mencoes, embed=embed, view=ticket_view, allowed_mentions=allowed_mentions)
@@ -157,28 +178,40 @@ class ConfirmarPedido(discord.ui.View):
                     "\n📚 No ticket, clique em **Como criar a Gamepass** para abrir o tutorial em português."
                 )
 
-            await interaction.response.edit_message(content=mensagem_confirmacao, embed=None, view=self)
+            await interaction.edit_original_response(content=mensagem_confirmacao, embed=None, view=self)
 
         except Exception as e:
             import traceback
             traceback.print_exc()
-            if not interaction.response.is_done():
-                await interaction.response.send_message(
-                    f"❌ Não foi possível criar o ticket: `{type(e).__name__}: {e}`",
-                    ephemeral=True,
+            if canal is not None and not ticket_salvo:
+                try:
+                    await canal.delete(reason="Falha ao salvar ticket")
+                except discord.HTTPException:
+                    traceback.print_exc()
+            if ticket_salvo:
+                self._finalizado = True
+                for item in self.children:
+                    item.disabled = True
+                await interaction.edit_original_response(
+                    content=f"⚠️ Seu ticket foi criado: {canal.mention}. Houve uma falha ao enviar alguma instrução; solicite ajuda à staff.",
+                    embed=None, view=self,
                 )
+            elif not interaction.response.is_done():
+                await interaction.response.send_message("❌ Não foi possível criar o ticket. Nenhum uso VIP foi contabilizado.", ephemeral=True)
             else:
-                await interaction.followup.send(
-                    f"❌ Não foi possível criar o ticket: `{type(e).__name__}: {e}`",
-                    ephemeral=True,
-                )
+                await interaction.followup.send("❌ Não foi possível criar o ticket. Nenhum uso VIP foi contabilizado.", ephemeral=True)
+        finally:
+            _pedidos_em_abertura.discard(chave)
 
     @discord.ui.button(label="❌ Cancelar", style=discord.ButtonStyle.red)
     async def cancelar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self._finalizado or (interaction.guild_id, interaction.user.id) in _pedidos_em_abertura:
+            return await interaction.response.send_message("⚠️ O pedido já está sendo processado ou foi aberto.", ephemeral=True)
+        self._finalizado = True
         for item in self.children:
             item.disabled = True
         await interaction.response.edit_message(
-            content="❌ Pedido cancelado.",
+            content="❌ Pedido cancelado. Nenhum uso VIP foi gasto.",
             embed=None,
             view=self,
         )
