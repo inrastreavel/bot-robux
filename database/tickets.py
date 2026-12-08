@@ -4,6 +4,7 @@ from math import ceil
 from time import time
 
 from database.database import DATABASE
+from database.vip import mes_atual
 
 
 async def criar_ticket(
@@ -18,8 +19,29 @@ async def criar_ticket(
     metodo_compra: str = "Outro",
     robux_gamepass: int = 0,
     vip_use_counted: bool = False,
+    limite_vip: int | None = None,
 ):
+    """Cria o ticket e, quando há desconto VIP, consome um uso na mesma transação."""
     async with aiosqlite.connect(str(DATABASE)) as db:
+        if metodo_compra == "Grupo" and desconto_aplicado and not vip_use_counted:
+            if limite_vip is None:
+                raise ValueError("Limite VIP obrigatório para tickets com desconto")
+            await db.execute("BEGIN IMMEDIATE")
+            mes = mes_atual()
+            cursor = await db.execute(
+                "SELECT usos FROM vip_uso WHERE user_id = ? AND mes = ?",
+                (user_id, mes),
+            )
+            row = await cursor.fetchone()
+            if (int(row[0]) if row else 0) >= max(0, int(limite_vip)):
+                await db.rollback()
+                return False
+            await db.execute(
+                "INSERT INTO vip_uso(user_id, mes, usos) VALUES (?, ?, 1) "
+                "ON CONFLICT(user_id, mes) DO UPDATE SET usos = usos + 1",
+                (user_id, mes),
+            )
+            vip_use_counted = True
         await db.execute(
             """
             INSERT INTO tickets (
@@ -49,6 +71,7 @@ async def criar_ticket(
             ),
         )
         await db.commit()
+        return True
 
 
 async def buscar_ticket(canal_id: int):
