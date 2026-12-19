@@ -1,3 +1,4 @@
+import io
 import sqlite3, re, discord, logging
 from contextlib import contextmanager
 from database.database import DATABASE
@@ -28,6 +29,7 @@ def db():
 def init():
     with db() as c:
         c.executescript("""
+ CREATE TABLE IF NOT EXISTS mush_banner(g INTEGER PRIMARY KEY, ext TEXT, dados BLOB);
  CREATE TABLE IF NOT EXISTS loja(g INTEGER PRIMARY KEY,catalogo INTEGER DEFAULT 1,pedidos INTEGER DEFAULT 1,titulo TEXT DEFAULT '🪽 Asas Mush',texto TEXT DEFAULT 'Confira os preços e escolha sua asa no catálogo.',banner TEXT DEFAULT '',categoria INTEGER DEFAULT 0,cargos TEXT DEFAULT '');
  CREATE TABLE IF NOT EXISTS asas(id INTEGER PRIMARY KEY AUTOINCREMENT,g INTEGER,nome TEXT,preco INTEGER,foto TEXT,q INTEGER CHECK(q>=0),emoji TEXT,ativa INTEGER DEFAULT 1,rev INTEGER DEFAULT 0);
  CREATE TABLE IF NOT EXISTS reservas(canal INTEGER PRIMARY KEY,g INTEGER,cliente INTEGER,asa INTEGER,estado TEXT DEFAULT 'aberto');
@@ -119,14 +121,22 @@ class Painel(discord.ui.View):
         await i.response.send_message(**lista(i.guild_id), ephemeral=True)
 
 
-def vitrine(g):
+def vitrine(g, editar=False):
     s = loja(g)
     e = discord.Embed(title=s["titulo"], description=s["texto"], color=0xBA85EB)
-    if s["banner"]:
+    with db() as c:
+        row = c.execute("SELECT ext,dados FROM mush_banner WHERE g=?", (g,)).fetchone()
+    extra = {"attachments": []} if editar else {}
+    if row:
+        nome = "banner_asas." + row["ext"]
+        arquivo = discord.File(io.BytesIO(row["dados"]), filename=nome)
+        extra = {"attachments": [arquivo]} if editar else {"file": arquivo}
+        e.set_image(url="attachment://" + nome)
+    elif s["banner"]:
         e.set_image(url=s["banner"])
     if not s["pedidos"]:
         e.set_footer(text="Pedidos pausados")
-    return dict(embed=e, view=Painel(s["catalogo"]))
+    return dict(embed=e, view=Painel(s["catalogo"]), **extra)
 
 
 async def publicar(i):
@@ -137,7 +147,8 @@ async def publicar(i):
 
 
 async def atualizar(i):
-    await i.response.defer(ephemeral=True, thinking=True)
+    if not i.response.is_done():
+        await i.response.defer(ephemeral=True, thinking=True)
     g = i.guild_id
     with db() as c:
         rows = c.execute("SELECT * FROM paineis WHERE g=?", (g,)).fetchall()
@@ -146,7 +157,7 @@ async def atualizar(i):
         try:
             await i.client.get_partial_messageable(r["canal"]).get_partial_message(
                 r["msg"]
-            ).edit(**vitrine(g))
+            ).edit(**vitrine(g, editar=True))
         except discord.NotFound:
             with db() as c:
                 c.execute("DELETE FROM paineis WHERE msg=?", (r["msg"],))
@@ -450,6 +461,8 @@ class Form(discord.ui.Modal):
                     "UPDATE loja SET titulo=?,texto=?,banner=?,categoria=?,cargos=? WHERE g=?",
                     (nome, val, url, cat, " ".join(ids), g),
                 )
+                if url:
+                    c.execute("DELETE FROM mush_banner WHERE g=?", (g,))
             return await atualizar(i)
         if not re.fullmatch(r"[0-9]+([.,][0-9]{1,2})?", val) or not re.fullmatch(
             "[0-9]+", num
@@ -536,6 +549,48 @@ async def detalhes(i, a):
     await i.response.edit_message(content=None, embed=card(a, estoque(a)), view=v)
 
 
+class EnviarBanner(discord.ui.Modal, title="Banner das Asas Mush"):
+    def __init__(self):
+        super().__init__(timeout=300)
+        self.arquivo = discord.ui.FileUpload(min_values=1, max_values=1, required=True)
+        self.add_item(discord.ui.Label(
+            text="Escolha uma imagem do seu dispositivo",
+            description="PNG, JPG, GIF ou WebP de até 8 MB.",
+            component=self.arquivo,
+        ))
+
+    async def on_submit(self, i):
+        from cogs.configbot import somente_admin
+        if not somente_admin(i):
+            return await aviso(i, "Apenas administradores podem alterar o banner.")
+        if len(self.arquivo.values) != 1:
+            return await aviso(i, "Escolha uma imagem.")
+        a = self.arquivo.values[0]
+        if not 0 < a.size <= min(8 * 1024**2, i.guild.filesize_limit):
+            return await aviso(i, "Escolha uma imagem de até 8 MB dentro do limite do servidor.")
+        await i.response.defer(ephemeral=True, thinking=True)
+        try:
+            data = await a.read()
+        except (discord.HTTPException, OSError):
+            return await i.followup.send("Falha ao baixar a imagem. Tente novamente.", ephemeral=True)
+        if data.startswith(bytes.fromhex("89504e470d0a1a0a")):
+            ext = "png"
+        elif data.startswith(bytes.fromhex("ffd8ff")):
+            ext = "jpg"
+        elif data.startswith((b"GIF87a", b"GIF89a")):
+            ext = "gif"
+        elif data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+            ext = "webp"
+        else:
+            ext = None
+        if not ext or len(data) != a.size or not a.width or not a.height:
+            return await i.followup.send("Imagem inválida ou incompleta. Use PNG, JPG, GIF ou WebP.", ephemeral=True)
+        with db() as c:
+            c.execute("INSERT OR REPLACE INTO mush_banner VALUES(?,?,?)", (i.guild_id, ext, data))
+            c.execute("UPDATE loja SET banner='' WHERE g=?", (i.guild_id,))
+        await atualizar(i)
+
+
 def admin(g):
     s = loja(g)
     v = discord.ui.View(timeout=300)
@@ -549,6 +604,20 @@ def admin(g):
     async def gerenciar(i):
         await i.response.send_message(**lista(g, editar=True), ephemeral=True)
 
+    async def enviar(i):
+        await i.response.send_modal(EnviarBanner())
+
+    async def remover_banner(i):
+        from cogs.configbot import somente_admin
+        if not somente_admin(i):
+            return await aviso(i, "Acesso restrito.")
+        with db() as c:
+            c.execute("DELETE FROM mush_banner WHERE g=?", (g,))
+            c.execute("UPDATE loja SET banner='' WHERE g=?", (g,))
+        await atualizar(i)
+
+    botao(v, "Enviar banner do PC", enviar, 1)
+    botao(v, "Remover banner", remover_banner)
     botao(v, "Adicionar asa", novo, 3)
     botao(v, "Asas e estoque", gerenciar, 1)
     botao(v, "Editar painel e tickets", painel)
@@ -569,3 +638,4 @@ def admin(g):
             4 if s[key] else 3,
         )
     return v
+
