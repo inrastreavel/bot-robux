@@ -97,10 +97,13 @@ class Tickets(commands.Cog):
 
     @app_commands.command(
         name="painel",
-        description="Enviar painel de atendimento."
+        description="Escolher e publicar o painel de Robux ou de Asas Mush."
     )
     @app_commands.choices(tipo=[app_commands.Choice(name="Robux", value="robux"), app_commands.Choice(name="Asas Mush", value="asas")])
-    async def painel(self, interaction: discord.Interaction, tipo: str = "robux"):
+    async def painel(self, interaction: discord.Interaction, tipo: str | None = None):
+        await self._publicar_painel(interaction, tipo)
+
+    async def _publicar_painel(self, interaction, tipo):
 
         etapa = "Iniciando comando"
 
@@ -125,6 +128,42 @@ class Tickets(commands.Cog):
                 await interaction.followup.send(
                     "❌ Você não possui permissão.",
                     ephemeral=True
+                )
+                return
+
+            if tipo is None:
+                menu = discord.ui.View(timeout=180)
+                usado = False
+
+                async def escolher(clique, valor):
+                    nonlocal usado
+                    if clique.user.id != interaction.user.id or clique.channel_id != interaction.channel_id:
+                        return await clique.response.send_message("Execute /painel no canal desejado.", ephemeral=True)
+                    if usado:
+                        return await clique.response.send_message("Escolha já registrada.", ephemeral=True)
+                    usado = True
+                    menu.stop()
+                    try:
+                        await self._publicar_painel(clique, valor)
+                    finally:
+                        try:
+                            await interaction.edit_original_response(content="Seleção encerrada.", view=None)
+                        except discord.HTTPException:
+                            pass
+
+                async def robux(clique):
+                    await escolher(clique, "robux")
+
+                async def asas(clique):
+                    await escolher(clique, "asas")
+
+                for nome, emoji, callback in [("Robux", "💰", robux), ("Asas Mush", "🪽", asas)]:
+                    button = discord.ui.Button(label=nome, emoji=emoji, style=discord.ButtonStyle.primary)
+                    button.callback = callback
+                    menu.add_item(button)
+                await interaction.followup.send(
+                    "Qual painel você quer publicar neste canal?",
+                    view=menu, ephemeral=True
                 )
                 return
 
@@ -475,4 +514,5 @@ class Tickets(commands.Cog):
 
 async def setup(bot):
     await bot.add_cog(Tickets(bot))
+
 
