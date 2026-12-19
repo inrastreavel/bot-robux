@@ -8,7 +8,7 @@ from utils.calculos_robux import formatar_reais
 from views.pix import PixCopyView
 
 
-PURCHASE_METHODS = {"Grupo", "Plus", "Gamepass", "Korblox"}
+PURCHASE_METHODS = {"Grupo", "Plus", "Gamepass", "Korblox", "Mush"}
 
 DEFAULT_TICKET_ADMIN_IDS = [
     1459424313483591711,
@@ -296,3 +296,4 @@ def mencoes_administracao(config):
     )
 
     return texto, allowed
+

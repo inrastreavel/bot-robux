@@ -457,6 +457,13 @@ class ConfigBotView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=300)
 
+    @discord.ui.button(label="Asas Mush", emoji="🪽", row=4)
+    async def asas(self, interaction, button):
+        if not somente_admin(interaction):
+            return await interaction.response.send_message("Acesso restrito.", ephemeral=True)
+        from views.asas import admin
+        await interaction.response.send_message("Gerencie o catálogo e o estoque disponível.", view=admin(interaction.guild_id), ephemeral=True)
+
     @discord.ui.button(label="Criar painel de compradores", emoji="🏆", style=discord.ButtonStyle.primary, row=4)
     async def painel_ranking(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not somente_admin(interaction):
@@ -569,3 +576,4 @@ class ConfigBot(commands.Cog):
 
 async def setup(bot):
     await bot.add_cog(ConfigBot(bot))
+

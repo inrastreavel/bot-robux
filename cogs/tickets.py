@@ -16,7 +16,7 @@ from database.tickets import (
 from utils.ticket_support import PURCHASE_METHODS, eh_anexo_comprovante, mencoes_administracao
 
 
-from utils.transcript import arquivar_ticket
+from utils.transcript import arquivar_ticket, AnexoIncompleto
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +63,10 @@ class Tickets(commands.Cog):
                         canal = await self.bot.fetch_channel(canal_id)
                     try:
                         await arquivar_ticket(canal, ticket)
+                    except AnexoIncompleto as exc:
+                        self._falhas_fechamento[canal_id] = asyncio.get_running_loop().time() + 3600
+                        logger.warning("[TRANSCRIPT] %s. Canal %s preservado. Nova tentativa em 1 hora.", exc, canal_id)
+                        continue
                     except Exception:
                         self._falhas_fechamento[canal_id] = asyncio.get_running_loop().time() + 60
                         logger.exception("[TRANSCRIPT] Falha no ticket %s; canal preservado para nova tentativa.", canal_id)
@@ -85,11 +89,18 @@ class Tickets(commands.Cog):
     async def antes_processar_fechamentos(self):
         await self.bot.wait_until_ready()
 
+    @commands.Cog.listener()
+    async def on_guild_channel_delete(self, channel):
+        from views.asas import encerrar
+        if encerrar(channel.id, True):
+            await atualizar_status_ticket(channel.id, "Fechado")
+
     @app_commands.command(
         name="painel",
         description="Enviar painel de atendimento."
     )
-    async def painel(self, interaction: discord.Interaction):
+    @app_commands.choices(tipo=[app_commands.Choice(name="Robux", value="robux"), app_commands.Choice(name="Asas Mush", value="asas")])
+    async def painel(self, interaction: discord.Interaction, tipo: str = "robux"):
 
         etapa = "Iniciando comando"
 
@@ -116,6 +127,10 @@ class Tickets(commands.Cog):
                     ephemeral=True
                 )
                 return
+
+            if tipo == "asas":
+                from views.asas import publicar
+                return await publicar(interaction)
 
             # Busca configurações
             etapa = "Carregando configurações"
@@ -333,6 +348,8 @@ class Tickets(commands.Cog):
             return await interaction.response.send_message(
                 "❌ Este canal não possui um ticket no banco de dados.", ephemeral=True
             )
+        if ticket[12] == "Mush":
+            return await interaction.response.send_message("Abra um novo pedido pelo catálogo.", ephemeral=True)
         if str(ticket[10]).casefold() != "fechado":
             return await interaction.response.send_message(
                 "ℹ️ Este ticket já está aberto.", ephemeral=True
@@ -458,3 +475,4 @@ class Tickets(commands.Cog):
 
 async def setup(bot):
     await bot.add_cog(Tickets(bot))
+

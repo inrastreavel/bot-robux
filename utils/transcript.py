@@ -47,6 +47,33 @@ def render_embed(embed):
     return ''.join(out)
 
 
+class AnexoIncompleto(IOError):
+    pass
+
+
+async def salvar_anexo(attachment, path):
+    import aiohttp
+    tmp = path.with_suffix(path.suffix + ".part")
+    motivo = ""
+    try:
+        for cached in (False, True, False):
+            try:
+                await asyncio.wait_for(attachment.save(tmp, use_cached=cached), timeout=180)
+                tamanho = tmp.stat().st_size
+                if tamanho == attachment.size:
+                    tmp.replace(path)
+                    return
+                motivo = f"{tamanho} de {attachment.size} bytes"
+            except (discord.HTTPException, aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                motivo = type(exc).__name__
+            tmp.unlink(missing_ok=True)
+            if cached:
+                await asyncio.sleep(2)
+        raise AnexoIncompleto(f"Anexo {attachment.id} incompleto ({motivo})")
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 async def gerar_transcript(channel, pasta):
     pasta = Path(pasta)
     anexos = pasta / 'anexos'
@@ -78,12 +105,7 @@ async def gerar_transcript(channel, pasta):
                     suffix = '.bin'
                 local = f'{attachment.id}{suffix}'
                 path = anexos / local
-                try:
-                    await asyncio.wait_for(attachment.save(path), timeout=180)
-                except discord.HTTPException:
-                    await asyncio.wait_for(attachment.save(path, use_cached=True), timeout=180)
-                if path.stat().st_size != attachment.size:
-                    raise IOError(f'Anexo incompleto: {attachment.id}')
+                await salvar_anexo(attachment, path)
                 files += 1
                 rel = 'anexos/' + local
                 mime = attachment.content_type or mimetypes.guess_type(attachment.filename)[0] or ''
@@ -159,3 +181,4 @@ async def arquivar_ticket(channel, ticket):
         async with aiosqlite.connect(str(DATABASE)) as db:
             await db.execute('INSERT OR IGNORE INTO transcripts_enviados VALUES (?, ?)', (channel.id, receipt.id))
             await db.commit()
+
