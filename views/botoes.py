@@ -65,8 +65,8 @@ async def _finalizar_ticket_com_avaliacao(
         description=(
             "Seu atendimento foi finalizado.\n\n"
             "Você pode avaliar nossa equipe, se desejar. A avaliação é opcional.\n\n"
-            f"🔒 Este ticket será apagado automaticamente <t:{prazo}:R>, "
-            "mesmo que você não envie uma avaliação."
+            f"🔒 Encerramento agendado para <t:{prazo}:T>. "
+            "O canal será excluído após o histórico ser salvo, mesmo sem avaliação."
         ),
         color=discord.Color.gold(),
     )
