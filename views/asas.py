@@ -123,6 +123,98 @@ def botao(v, label, cb, style=2, disabled=False):
     v.add_item(b)
 
 
+import asyncio
+import time
+
+_icones = {}
+_cargas = {}
+_proxima = {}
+_carregados = set()
+_trava = asyncio.Lock()
+
+
+def reduzir(dados):
+    from PIL import Image, ImageOps
+    with Image.open(io.BytesIO(dados)) as im:
+        if im.width * im.height > 20000000:
+            raise ValueError("Imagem grande demais para a miniatura")
+        img = ImageOps.exif_transpose(im).convert("RGBA")
+        box = img.getchannel("A").getbbox()
+        if not box:
+            raise ValueError("Imagem transparente")
+        img = ImageOps.contain(img.crop(box), (128, 128), Image.Resampling.LANCZOS)
+        base = Image.new("RGBA", (128, 128))
+        base.alpha_composite(img, ((128-img.width)//2, (128-img.height)//2))
+        out = io.BytesIO()
+        base.save(out, "PNG")
+        return out.getvalue()
+
+
+def nome_icone(a):
+    m = re.fullmatch(r"attachment://asa_([0-9]+)[.][a-z]+", a["foto"] or "")
+    return "mushfoto_" + m[1] if m else None
+
+
+async def preparar_icones(client, g):
+    async with _trava:
+        try:
+            with db() as c:
+                rows = c.execute("SELECT id,foto FROM asas WHERE g=? AND foto LIKE 'attachment://%'", (g,)).fetchall()
+            if not rows:
+                return
+            if client.application_id not in _carregados:
+                for em in await client.fetch_application_emojis():
+                    if em.name.startswith("mushfoto_"):
+                        _icones[em.name] = em
+                _carregados.add(client.application_id)
+            for a in rows:
+                name = nome_icone(a)
+                if not name or name in _icones or time.monotonic() < _proxima.get(name, 0):
+                    continue
+                try:
+                    with db() as c:
+                        row = c.execute("SELECT dados FROM mush_fotos JOIN asas ON asas.id=asa WHERE asa=? AND foto=?", (a["id"], a["foto"])).fetchone()
+                    if not row:
+                        continue
+                    png = await asyncio.to_thread(reduzir, row[0])
+                    _icones[name] = await client.create_application_emoji(name=name, image=png)
+                    _proxima.pop(name, None)
+                except Exception:
+                    _proxima[name] = time.monotonic() + 300
+                    log.exception("Falha na miniatura da asa %s", a["id"])
+        except Exception:
+            _proxima[g] = time.monotonic() + 120
+            log.exception("Falha ao carregar miniaturas")
+
+
+async def sincronizar(client, g):
+    if _proxima.get(g, 0) > time.monotonic():
+        return
+    task = _cargas.get(g)
+    if task is None or task.done():
+        task = _cargas[g] = asyncio.create_task(preparar_icones(client, g))
+    await asyncio.wait([task], timeout=6)
+
+
+async def descartar(a):
+    name = nome_icone(a)
+    if not name:
+        return
+    async with _trava:
+        em = _icones.pop(name, None)
+        if em:
+            try:
+                await em.delete()
+            except discord.HTTPException:
+                log.warning("Miniatura antiga mantida no Discord: %s", name)
+
+
+async def abrir_lista(i, editar=False):
+    await i.response.defer(ephemeral=True, thinking=True)
+    await sincronizar(i.client, i.guild_id)
+    await i.followup.send(**lista(i.guild_id, editar=editar), ephemeral=True)
+
+
 class Painel(discord.ui.View):
     def __init__(self, on=True):
         super().__init__(timeout=None)
@@ -132,7 +224,7 @@ class Painel(discord.ui.View):
     async def abrir(self, i, b):
         if not loja(i.guild_id)["catalogo"]:
             return await aviso(i, "Catálogo desativado.")
-        await i.response.send_message(**lista(i.guild_id), ephemeral=True)
+        await abrir_lista(i)
 
 
 def vitrine(g, editar=False):
@@ -245,7 +337,7 @@ def lista(g, p=0, editar=False):
                 description=f"{preco(a)} · {estoque(a)}"
                 + ("" if a["ativa"] else " · Oculta"),
                 value=str(a["id"]),
-                emoji=a["emoji"] or "🪽",
+                emoji=_icones.get(nome_icone(a)) or a["emoji"] or "🪽",
             )
             for a in rows[p * 25 : p * 25 + 25]
         ],
@@ -475,7 +567,7 @@ class Form(discord.ui.Modal):
                 ("Link HTTPS da foto", a["foto"] if a and a["foto"].startswith("https://") else "", 500),
                 ("Quantidade disponível para venda", a["q"] if a else "", 8),
                 (
-                    "Emoji do servidor, exemplo :asa: (opcional)",
+                    "Emoji alternativo (opcional)",
                     a["emoji"] if a else "",
                     80,
                 ),
@@ -592,6 +684,10 @@ class Form(discord.ui.Modal):
                     c.execute("INSERT OR REPLACE INTO mush_fotos VALUES(?,?)", (key, data))
                 elif not self.upload:
                     c.execute("DELETE FROM mush_fotos WHERE asa=?", (key,))
+        if ok and self.a and url != self.a["foto"]:
+            asyncio.create_task(descartar(self.a))
+        if ok and data is not None:
+            await sincronizar(i.client, g)
         await aviso(
             i,
             (
@@ -626,6 +722,8 @@ async def detalhes(i, a):
                 ).rowcount
                 if ok:
                     c.execute("DELETE FROM mush_fotos WHERE asa=?", (k,))
+            if ok:
+                asyncio.create_task(descartar(a))
             await h.response.edit_message(attachments=[],
                 content=(
                     "Asa removida." if ok else "Resolva as reservas antes de remover."
@@ -685,7 +783,7 @@ def admin(g):
         await i.response.send_modal(Form(g, painel=True))
 
     async def gerenciar(i):
-        await i.response.send_message(**lista(g, editar=True), ephemeral=True)
+        await abrir_lista(i, editar=True)
 
     async def enviar(i):
         await i.response.send_modal(EnviarBanner())
@@ -725,5 +823,6 @@ def admin(g):
             4 if s[key] else 3,
         )
     return v
+
 
 
