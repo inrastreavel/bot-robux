@@ -299,3 +299,11 @@ async def atualizar_desconto_vip_ticket(
         )
 
         await db.commit()
+
+
+async def cancelar_fechamento(canal_id):
+    async with aiosqlite.connect(str(DATABASE)) as db:
+        await db.execute("UPDATE tickets SET status='Aguardando', fechar_em=NULL WHERE canal_id=? AND status='Fechado'", (canal_id,))
+        if await (await db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='transcripts_enviados'")).fetchone():
+            await db.execute("DELETE FROM transcripts_enviados WHERE ticket_id=?", (canal_id,))
+        await db.commit()
