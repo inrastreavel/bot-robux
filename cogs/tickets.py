@@ -27,6 +27,8 @@ class Tickets(commands.Cog):
         self.bot = bot
         self._locks_fechamento = WeakValueDictionary()
         self._falhas_fechamento = {}
+        self._em_andamento = {}
+        self._arquivos = asyncio.Semaphore(4)
 
     def _lock_ticket(self, canal_id):
         lock = self._locks_fechamento.get(canal_id)
@@ -40,6 +42,8 @@ class Tickets(commands.Cog):
 
     def cog_unload(self):
         self.processar_fechamentos.cancel()
+        for tarefa in list(self._em_andamento.values()):
+            tarefa.cancel()
 
     @tasks.loop(seconds=1)
     async def processar_fechamentos(self):
@@ -49,41 +53,70 @@ class Tickets(commands.Cog):
             logger.exception("[TICKETS] Falha ao consultar fechamentos programados.")
             return
         for canal_id, prazo in pendentes:
-            agora = asyncio.get_running_loop().time()
-            if self._falhas_fechamento.get(canal_id, 0) > agora:
+            if canal_id in self._em_andamento:
                 continue
+            if self._falhas_fechamento.get(canal_id, 0) > asyncio.get_running_loop().time():
+                continue
+            self._em_andamento[canal_id] = asyncio.create_task(self._finalizar(canal_id, prazo))
+
+    async def _finalizar(self, canal_id, prazo):
+        etapa = "consulta"
+        try:
             async with self._lock_ticket(canal_id):
-                try:
-                    ticket = await buscar_ticket(canal_id)
-                    if ticket is None or ticket[15] != prazo:
-                        self._falhas_fechamento.pop(canal_id, None)
-                        continue
-                    canal = self.bot.get_channel(canal_id)
-                    if canal is None:
-                        canal = await self.bot.fetch_channel(canal_id)
+                ticket = await buscar_ticket(canal_id)
+                if not ticket or ticket[15] != prazo:
+                    return
+                etapa = "localizar canal"
+                canal = self.bot.get_channel(canal_id)
+                if canal is None:
                     try:
-                        await arquivar_ticket(canal, ticket)
-                    except AnexoIncompleto as exc:
-                        self._falhas_fechamento[canal_id] = asyncio.get_running_loop().time() + 3600
-                        logger.warning("[TRANSCRIPT] %s. Canal %s preservado. Nova tentativa em 1 hora.", exc, canal_id)
-                        continue
-                    except Exception:
-                        self._falhas_fechamento[canal_id] = asyncio.get_running_loop().time() + 60
-                        logger.exception("[TRANSCRIPT] Falha no ticket %s; canal preservado para nova tentativa.", canal_id)
-                        continue
-                    await canal.delete(reason="Fechamento automático após arquivamento do transcript")
-                except discord.NotFound:
-                    pass  # O canal já foi apagado.
-                except Exception:
-                    self._falhas_fechamento[canal_id] = agora + 15
-                    logger.exception("[TICKETS] Falha ao apagar o ticket %s; tentando novamente.", canal_id)
-                    continue
+                        canal = await self.bot.fetch_channel(canal_id)
+                    except discord.NotFound as exc:
+                        if exc.code != 10003:
+                            raise
+                        await fechar_ticket(canal_id)
+                        return
+
+                # Fecha o acesso do comprador mesmo quando o arquivo ainda está na fila.
+                cliente_id = int(ticket[1])
+                if canal.topic == str(cliente_id) or canal.topic == f"Mush {cliente_id}":
+                    try:
+                        cliente = canal.guild.get_member(cliente_id)
+                        if cliente is None:
+                            try:
+                                cliente = await canal.guild.fetch_member(cliente_id)
+                            except discord.NotFound:
+                                cliente = None
+                        if cliente and cliente.id != self.bot.user.id:
+                            perm = canal.overwrites_for(cliente)
+                            perm.view_channel = False
+                            perm.send_messages = False
+                            await canal.set_permissions(cliente, overwrite=perm, reason="Prazo do ticket encerrado")
+                        await canal.edit(topic=f"Encerrado {cliente_id}", reason="Liberar novo atendimento")
+                    except discord.HTTPException:
+                        logger.exception("[TICKETS] Falha ao restringir acesso no canal %s", canal_id)
+
+                etapa = "arquivar histórico"
+                async with self._arquivos:
+                    await asyncio.wait_for(arquivar_ticket(canal, ticket), timeout=240)
+                atual = await buscar_ticket(canal_id)
+                if not atual or atual[15] != prazo:
+                    return
+                etapa = "excluir canal"
                 try:
-                    await fechar_ticket(canal_id)
-                    self._falhas_fechamento.pop(canal_id, None)
-                except Exception:
-                    self._falhas_fechamento[canal_id] = agora + 15
-                    logger.exception("[TICKETS] Falha ao limpar o ticket %s do banco.", canal_id)
+                    await canal.delete(reason="Histórico arquivado")
+                except discord.NotFound as exc:
+                    if exc.code != 10003:
+                        raise
+                etapa = "limpar banco"
+                await fechar_ticket(canal_id)
+                self._falhas_fechamento.pop(canal_id, None)
+                logger.info("[TICKETS] Ticket %s encerrado", canal_id)
+        except Exception as exc:
+            self._falhas_fechamento[canal_id] = asyncio.get_running_loop().time() + 60
+            logger.exception("[TICKETS] Canal %s, etapa %s. Nova tentativa em 60s.", canal_id, etapa)
+        finally:
+            self._em_andamento.pop(canal_id, None)
 
     @processar_fechamentos.before_loop
     async def antes_processar_fechamentos(self):
@@ -378,6 +411,8 @@ class Tickets(commands.Cog):
                 "❌ Apenas a equipe pode reabrir tickets.", ephemeral=True
             )
 
+        if interaction.channel.id in self._em_andamento:
+            return await interaction.response.send_message("O histórico está sendo salvo. Aguarde o fim da tentativa.", ephemeral=True)
         async with self._lock_ticket(interaction.channel.id):
             await self._reabrir_ticket(interaction)
 
@@ -449,7 +484,17 @@ class Tickets(commands.Cog):
                 ephemeral=True
             )
 
-        await atualizar_status_ticket(interaction.channel.id, "Aguardando")
+        from database.tickets import cancelar_fechamento
+        await cancelar_fechamento(interaction.channel.id)
+        if interaction.channel.topic == f"Encerrado {ticket[1]}":
+            await interaction.channel.edit(topic=str(ticket[1]))
+            cliente = interaction.guild.get_member(int(ticket[1]))
+            if cliente is None:
+                cliente = await interaction.guild.fetch_member(int(ticket[1]))
+            perm = interaction.channel.overwrites_for(cliente)
+            perm.view_channel = True
+            perm.send_messages = True
+            await interaction.channel.set_permissions(cliente, overwrite=perm)
         self._falhas_fechamento.pop(interaction.channel.id, None)
         # Restaura a permissão individual retirada de quem fechou o ticket.
         fechado_por = ticket[3]
