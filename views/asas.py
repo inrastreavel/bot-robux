@@ -157,26 +157,60 @@ async def publicar(i):
     m = await i.channel.send(**vitrine(i.guild_id))
     with db() as c:
         c.execute("INSERT INTO paineis VALUES(?,?,?)", (i.guild_id, i.channel_id, m.id))
-    await i.followup.send("Painel de asas publicado.", ephemeral=True)
+    from cogs.configbot import somente_admin
+    if not somente_admin(i):
+        return await i.followup.send("Painel de asas publicado.", ephemeral=True)
+    menu = discord.ui.View(timeout=600)
+
+    async def anexar(j):
+        if not somente_admin(j):
+            return await aviso(j, "Apenas administradores podem alterar o banner.")
+        await j.response.send_modal(EnviarBanner())
+
+    botao(menu, "Enviar imagem do painel", anexar, 1)
+    await i.followup.send(
+        f"[Painel publicado]({m.jump_url}). Envie uma imagem para os painéis de Asas Mush deste servidor.",
+        view=menu, ephemeral=True,
+    )
 
 
-async def atualizar(i):
+async def atualizar(i, mostrar=False):
     if not i.response.is_done():
         await i.response.defer(ephemeral=True, thinking=True)
     g = i.guild_id
     with db() as c:
         rows = c.execute("SELECT * FROM paineis WHERE g=?", (g,)).fetchall()
     erros = 0
+    aplicados = []
     for r in rows:
         try:
-            await i.client.get_partial_messageable(r["canal"]).get_partial_message(
+            msg = await i.client.get_partial_messageable(r["canal"]).get_partial_message(
                 r["msg"]
             ).edit(**vitrine(g, editar=True))
+            if mostrar and not any(e.image.url for e in msg.embeds):
+                erros += 1
+            else:
+                aplicados.append(msg.jump_url)
         except discord.NotFound:
             with db() as c:
                 c.execute("DELETE FROM paineis WHERE msg=?", (r["msg"],))
         except discord.HTTPException:
+            log.exception("Falha ao atualizar painel de asas %s", r["msg"])
             erros += 1
+    if mostrar:
+        previa = vitrine(g)
+        previa.pop("view", None)
+        texto = "Imagem salva. "
+        if aplicados:
+            texto += f"Atualizei {len(aplicados)} painel(is). [Ver painel]({aplicados[-1]})"
+        elif not erros:
+            texto += "Nenhum painel registrado. Use /painel e escolha Asas Mush."
+        if erros:
+            texto += f" Falha em {erros} painel(is). Confira as permissões Anexar arquivos e Inserir links."
+        try:
+            return await i.followup.send(texto, ephemeral=True, **previa)
+        except discord.HTTPException:
+            return await i.followup.send(texto + " Não consegui mostrar a prévia.", ephemeral=True)
     await i.followup.send(
         "Configuração salva."
         + (
@@ -637,7 +671,7 @@ class EnviarBanner(discord.ui.Modal, title="Banner das Asas Mush"):
         with db() as c:
             c.execute("INSERT OR REPLACE INTO mush_banner VALUES(?,?,?)", (i.guild_id, ext, data))
             c.execute("UPDATE loja SET banner='' WHERE g=?", (i.guild_id,))
-        await atualizar(i)
+        await atualizar(i, mostrar=True)
 
 
 def admin(g):
@@ -691,4 +725,5 @@ def admin(g):
             4 if s[key] else 3,
         )
     return v
+
 
