@@ -29,6 +29,7 @@ def db():
 def init():
     with db() as c:
         c.executescript("""
+ CREATE TABLE IF NOT EXISTS mush_fotos(asa INTEGER PRIMARY KEY, dados BLOB NOT NULL);
  CREATE TABLE IF NOT EXISTS mush_banner(g INTEGER PRIMARY KEY, ext TEXT, dados BLOB);
  CREATE TABLE IF NOT EXISTS loja(g INTEGER PRIMARY KEY,catalogo INTEGER DEFAULT 1,pedidos INTEGER DEFAULT 1,titulo TEXT DEFAULT '🪽 Asas Mush',texto TEXT DEFAULT 'Confira os preços e escolha sua asa no catálogo.',banner TEXT DEFAULT '',categoria INTEGER DEFAULT 0,cargos TEXT DEFAULT '');
  CREATE TABLE IF NOT EXISTS asas(id INTEGER PRIMARY KEY AUTOINCREMENT,g INTEGER,nome TEXT,preco INTEGER,foto TEXT,q INTEGER CHECK(q>=0),emoji TEXT,ativa INTEGER DEFAULT 1,rev INTEGER DEFAULT 0);
@@ -97,7 +98,20 @@ def card(a, text):
     ).set_image(url=a["foto"])
 
 
+def foto(a, envio=False):
+    if not a["foto"].startswith("attachment://"):
+        return {} if envio else {"attachments": []}
+    with db() as c:
+        row = c.execute("SELECT dados FROM mush_fotos WHERE asa=?", (a["id"],)).fetchone()
+    if not row:
+        return {}
+    f = discord.File(io.BytesIO(row[0]), filename=a["foto"].split("/")[-1])
+    return {"file": f} if envio else {"attachments": [f]}
+
+
 def aviso(i, t):
+    if i.response.is_done():
+        return i.followup.send(t, ephemeral=True)
     return i.response.send_message(t, ephemeral=True)
 
 
@@ -220,11 +234,11 @@ def lista(g, p=0, editar=False):
 
         async def nao(j):
             await j.response.edit_message(
-                content="Compra cancelada.", embed=None, view=None
+                content="Compra cancelada.", attachments=[], embed=None, view=None
             )
 
         async def voltar(j):
-            await j.response.edit_message(**lista(g, p))
+            await j.response.edit_message(attachments=[], **lista(g, p))
 
         botao(w, "Confirmar compra", sim, 3, not ok)
         botao(w, "Cancelar", nao, 4)
@@ -236,7 +250,7 @@ def lista(g, p=0, editar=False):
                 estoque(a)
                 + (" · Confirmar compra?" if ok else " · Compra indisponível"),
             ),
-            view=w,
+            view=w, **foto(a),
         )
 
     sel.callback = escolher
@@ -323,7 +337,7 @@ async def comprar(i, a):
     )
 
     async def fim(t):
-        await i.edit_original_response(content=t, embed=None, view=None)
+        await i.edit_original_response(content=t, attachments=[], embed=None, view=None)
 
     if not isinstance(cat, discord.CategoryChannel):
         return await fim("A equipe precisa configurar a categoria dos tickets.")
@@ -359,7 +373,7 @@ async def comprar(i, a):
             embed=card(
                 a, "Envie o comprovante neste ticket. A equipe confirmará a entrega."
             ),
-            view=Equipe(),
+            view=Equipe(), **foto(a, envio=True),
             allowed_mentions=allow,
         )
     except Exception:
@@ -380,11 +394,35 @@ async def comprar(i, a):
     await fim(f"Uma unidade reservada. Acesse {ch.mention}.")
 
 
+async def ler_imagem(i, a):
+    if not 0 < a.size <= min(8 * 1024**2, i.guild.filesize_limit):
+        return await aviso(i, "Escolha uma imagem de até 8 MB dentro do limite do servidor.")
+    await i.response.defer(ephemeral=True, thinking=True)
+    try:
+        data = await a.read()
+    except (discord.HTTPException, OSError):
+        return await i.followup.send("Falha ao baixar a imagem. Tente novamente.", ephemeral=True)
+    if data.startswith(bytes.fromhex("89504e470d0a1a0a")):
+        ext = "png"
+    elif data.startswith(bytes.fromhex("ffd8ff")):
+        ext = "jpg"
+    elif data.startswith((b"GIF87a", b"GIF89a")):
+        ext = "gif"
+    elif data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        ext = "webp"
+    else:
+        ext = None
+    if not ext or len(data) != a.size or not a.width or not a.height:
+        return await i.followup.send("Imagem inválida ou incompleta. Use PNG, JPG, GIF ou WebP.", ephemeral=True)
+    return ext, data
+
+
 class Form(discord.ui.Modal):
-    def __init__(self, g, a=None, painel=False):
+    def __init__(self, g, a=None, painel=False, link=False):
         super().__init__(
             title="Editar painel" if painel else "Editar asa" if a else "Adicionar asa"
         )
+        self.upload = not painel and not link
         self.a = a
         self.painel = painel
         if painel:
@@ -400,7 +438,7 @@ class Form(discord.ui.Modal):
             campos = [
                 ("Nome", a["nome"] if a else "", 80),
                 ("Preço em reais, exemplo 19,90", preco(a)[3:] if a else "", 10),
-                ("Link HTTPS da foto", a["foto"] if a else "", 500),
+                ("Link HTTPS da foto", a["foto"] if a and a["foto"].startswith("https://") else "", 500),
                 ("Quantidade disponível para venda", a["q"] if a else "", 8),
                 (
                     "Emoji do servidor, exemplo :asa: (opcional)",
@@ -409,28 +447,29 @@ class Form(discord.ui.Modal):
                 ),
             ]
         for n, (label, value, size) in enumerate(campos):
-            self.add_item(
-                discord.ui.TextInput(
-                    label=label,
-                    default=str(value or "") if value != 0 else "0",
-                    max_length=size,
-                    required=n < 2 or (not painel and n < 4),
-                    style=(
-                        discord.TextStyle.paragraph
-                        if size > 500
-                        else discord.TextStyle.short
-                    ),
-                )
+            if self.upload and n == 2:
+                self.imagem = discord.ui.FileUpload(min_values=0 if a else 1, max_values=1, required=not a)
+                self.add_item(discord.ui.Label(
+                    text="Foto da asa",
+                    description="Deixe em branco para manter a foto atual." if a else "PNG, JPG, GIF ou WebP de até 8 MB.",
+                    component=self.imagem))
+                continue
+            campo = discord.ui.TextInput(
+                default=str(value or "") if value != 0 else "0",
+                max_length=size,
+                required=n < 2 or (not painel and n < 4),
+                style=discord.TextStyle.paragraph if size > 500 else discord.TextStyle.short,
             )
+            self.add_item(discord.ui.Label(text=label, component=campo))
 
     async def on_submit(self, i):
         g = i.guild_id
-        nome, val, url, num, extra = [x.value.strip() for x in self.children]
+        nome, val, url, num, extra = [x.component.value.strip() if isinstance(x.component, discord.ui.TextInput) else "" for x in self.children]
         if (
             not nome
             or not val
             or (
-                (url or not self.painel)
+                not self.upload and (url or not self.painel)
                 and not re.fullmatch(r"https://[^/\s]+/\S+", url)
             )
         ):
@@ -488,6 +527,18 @@ class Form(discord.ui.Modal):
                     i, "Emoji não encontrado. Use :nome: ou deixe em branco."
                 )
             extra = str(em)
+        data = None
+        if self.upload:
+            if self.imagem.values:
+                resultado = await ler_imagem(i, self.imagem.values[0])
+                if not isinstance(resultado, tuple):
+                    return
+                ext, data = resultado
+                url = f"attachment://asa_{i.id}.{ext}"
+            elif self.a:
+                url = self.a["foto"]
+            else:
+                return await aviso(i, "Selecione uma foto.")
         dados = (nome, cents, url, int(num), extra, g)
         with db() as c:
             if self.a:
@@ -496,10 +547,17 @@ class Form(discord.ui.Modal):
                     dados + (self.a["id"], self.a["rev"]),
                 ).rowcount
             else:
-                ok = c.execute(
+                cursor = c.execute(
                     "INSERT INTO asas(nome,preco,foto,q,emoji,g) VALUES(?,?,?,?,?,?)",
                     dados,
-                ).rowcount
+                )
+                ok = cursor.rowcount
+            if ok:
+                key = self.a["id"] if self.a else cursor.lastrowid
+                if data is not None:
+                    c.execute("INSERT OR REPLACE INTO mush_fotos VALUES(?,?)", (key, data))
+                elif not self.upload:
+                    c.execute("DELETE FROM mush_fotos WHERE asa=?", (key,))
         await aviso(
             i,
             (
@@ -532,7 +590,9 @@ async def detalhes(i, a):
                     "DELETE FROM asas WHERE id=? AND NOT EXISTS(SELECT 1 FROM reservas WHERE asa=? AND estado='aberto')",
                     (k, k),
                 ).rowcount
-            await h.response.edit_message(
+                if ok:
+                    c.execute("DELETE FROM mush_fotos WHERE asa=?", (k,))
+            await h.response.edit_message(attachments=[],
                 content=(
                     "Asa removida." if ok else "Resolva as reservas antes de remover."
                 ),
@@ -543,10 +603,14 @@ async def detalhes(i, a):
         botao(w, "Confirmar exclusão", excluir, 4)
         await j.response.edit_message(content="Remover esta asa?", view=w)
 
-    botao(v, "Editar / Repor estoque", editar, 1)
+    async def por_link(j):
+        await j.response.send_modal(Form(g, item(g, k), link=True))
+
+    botao(v, "Editar foto / Estoque", editar, 1)
+    botao(v, "Usar link de foto", por_link)
     botao(v, "Ocultar" if a["ativa"] else "Exibir", toggle)
     botao(v, "Remover", remover, 4)
-    await i.response.edit_message(content=None, embed=card(a, estoque(a)), view=v)
+    await i.response.edit_message(content=None, embed=card(a, estoque(a)), view=v, **foto(a))
 
 
 class EnviarBanner(discord.ui.Modal, title="Banner das Asas Mush"):
@@ -566,25 +630,10 @@ class EnviarBanner(discord.ui.Modal, title="Banner das Asas Mush"):
         if len(self.arquivo.values) != 1:
             return await aviso(i, "Escolha uma imagem.")
         a = self.arquivo.values[0]
-        if not 0 < a.size <= min(8 * 1024**2, i.guild.filesize_limit):
-            return await aviso(i, "Escolha uma imagem de até 8 MB dentro do limite do servidor.")
-        await i.response.defer(ephemeral=True, thinking=True)
-        try:
-            data = await a.read()
-        except (discord.HTTPException, OSError):
-            return await i.followup.send("Falha ao baixar a imagem. Tente novamente.", ephemeral=True)
-        if data.startswith(bytes.fromhex("89504e470d0a1a0a")):
-            ext = "png"
-        elif data.startswith(bytes.fromhex("ffd8ff")):
-            ext = "jpg"
-        elif data.startswith((b"GIF87a", b"GIF89a")):
-            ext = "gif"
-        elif data.startswith(b"RIFF") and data[8:12] == b"WEBP":
-            ext = "webp"
-        else:
-            ext = None
-        if not ext or len(data) != a.size or not a.width or not a.height:
-            return await i.followup.send("Imagem inválida ou incompleta. Use PNG, JPG, GIF ou WebP.", ephemeral=True)
+        resultado = await ler_imagem(i, a)
+        if not isinstance(resultado, tuple):
+            return
+        ext, data = resultado
         with db() as c:
             c.execute("INSERT OR REPLACE INTO mush_banner VALUES(?,?,?)", (i.guild_id, ext, data))
             c.execute("UPDATE loja SET banner='' WHERE g=?", (i.guild_id,))
@@ -618,7 +667,11 @@ def admin(g):
 
     botao(v, "Enviar banner do PC", enviar, 1)
     botao(v, "Remover banner", remover_banner)
+    async def novo_link(i):
+        await i.response.send_modal(Form(g, link=True))
+
     botao(v, "Adicionar asa", novo, 3)
+    botao(v, "Adicionar por link", novo_link)
     botao(v, "Asas e estoque", gerenciar, 1)
     botao(v, "Editar painel e tickets", painel)
     for key, label in [
