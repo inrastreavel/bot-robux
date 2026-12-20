@@ -1,6 +1,8 @@
 """Arquivo privado de tickets, enviado antes de excluir o canal."""
 import asyncio
 import html
+import re
+import logging
 import mimetypes
 import tempfile
 import zipfile
@@ -77,7 +79,10 @@ async def salvar_anexo(attachment, path):
 async def salvar_anexo_ticket(channel, msg, attachment, path):
     # O arquivo do próprio produto pode ser recuperado mesmo se a CDN falhar.
     # Só aceita exatamente a foto do pedido vinculada a esta mensagem do bot.
-    if msg.author.id == channel.guild.me.id and attachment.filename.startswith("asa_"):
+    produto = msg.author.id == channel.guild.me.id and re.fullmatch(
+        r"asa_[0-9]+[.](?:png|webp|jpg|jpeg|gif)", attachment.filename, re.I
+    )
+    if produto:
         async with aiosqlite.connect(str(DATABASE)) as db:
             existe = await (await db.execute(
                 "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('mush_fotos','asas','reservas')"
@@ -86,21 +91,27 @@ async def salvar_anexo_ticket(channel, msg, attachment, path):
                 row = await (await db.execute(
                     """SELECT f.dados FROM reservas r JOIN asas a ON r.asa=a.id
                        JOIN mush_fotos f ON f.asa=a.id
-                       WHERE r.canal=? AND a.foto=? AND length(f.dados)=?""",
-                    (channel.id, "attachment://" + attachment.filename, attachment.size)
+                       WHERE r.canal=? AND a.foto=? AND length(f.dados)>0""",
+                    (channel.id, "attachment://" + attachment.filename)
                 )).fetchone()
                 if row:
                     await asyncio.to_thread(path.write_bytes, row[0])
-                    return
+                    return "Foto original do catálogo"
     try:
-        await salvar_anexo(attachment, path)
-    except AnexoIncompleto:
-        # Atualiza a URL assinada sem descartar comprovantes nem aceitar arquivos parciais.
-        nova = await channel.fetch_message(msg.id)
-        atual = next((a for a in nova.attachments if a.id == attachment.id and a.size == attachment.size), None)
-        if atual is None:
-            raise
-        await salvar_anexo(atual, path)
+        try:
+            await salvar_anexo(attachment, path)
+        except AnexoIncompleto:
+            nova = await channel.fetch_message(msg.id)
+            atual = next((a for a in nova.attachments if a.id == attachment.id), None)
+            if atual is None:
+                raise
+            await salvar_anexo(atual, path)
+    except (AnexoIncompleto, discord.HTTPException, asyncio.TimeoutError) as exc:
+        if not produto:
+            raise AnexoIncompleto(f"Anexo {attachment.id} da mensagem {msg.id} indisponível") from exc
+        logging.getLogger(__name__).warning("Foto de catálogo indisponível no ticket %s: %s", channel.id, attachment.id)
+        return False
+    return "Anexo"
 
 
 async def gerar_transcript(channel, pasta):
@@ -134,11 +145,14 @@ async def gerar_transcript(channel, pasta):
                     suffix = '.bin'
                 local = f'{attachment.id}{suffix}'
                 path = anexos / local
-                await salvar_anexo_ticket(channel, msg, attachment, path)
+                origem = await salvar_anexo_ticket(channel, msg, attachment, path)
+                if origem is False:
+                    f.write(f"<p>Foto do produto indisponível: {esc(attachment.filename)} (ID {attachment.id}). Não incluída no ZIP.</p>")
+                    continue
                 files += 1
                 rel = 'anexos/' + local
                 mime = attachment.content_type or mimetypes.guess_type(attachment.filename)[0] or ''
-                f.write(f'<p>{link(rel, attachment.filename)} ({attachment.size} bytes)</p>')
+                f.write(f'<p>{origem}: {link(rel, attachment.filename)} ({path.stat().st_size} bytes)</p>')
                 if mime in ('image/png','image/jpeg','image/gif','image/webp','image/avif','image/bmp'):
                     f.write(f'<img loading="lazy" src="{esc(rel)}" alt="{esc(attachment.filename)}">')
                 elif mime in ('video/mp4','video/webm'):

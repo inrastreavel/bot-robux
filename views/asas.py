@@ -761,8 +761,62 @@ async def ler_imagem(i, a):
     return ext, data
 
 
+FOTOS_ITENS = {'abraco': 'Abraço',
+    'bola_de_neve': 'Bola de neve',
+    'cartinha': 'Cartinha',
+    'chave_de_gelo': 'Chave de gelo',
+    'colecao_pack': 'Coleção pack',
+    'cookie': 'Cookie',
+    'cubo_de_gelo': 'Cubo de gelo',
+    'ima': 'Ímã',
+    'meia': 'Meia',
+    'pirulito': 'Pirulito',
+    'presente': 'Presente',
+    'saco_do_papai_noel': 'Saco do Papai Noel',
+    'sino': 'Sino',
+    'varinha_de_estrela': 'Varinha de estrela',
+    'xicara': 'Xícara'}
+PASTA_ITENS = Path(__file__).with_name("itens_mush")
+
+
+def nome_foto(texto):
+    return "".join(c for c in unicodedata.normalize("NFD", chave_nome(texto))
+                   if not unicodedata.combining(c))
+
+
+async def galeria(i, produto=None):
+    g = i.guild_id
+    opcoes = [discord.SelectOption(label=nome, value=slug)
+              for slug, nome in FOTOS_ITENS.items() if (PASTA_ITENS / (slug + ".png")).is_file()]
+    if not opcoes:
+        return await aviso(i, "Envie a pasta views/itens_mush junto com o código do bot.")
+    v = discord.ui.View(timeout=300)
+    sel = discord.ui.Select(placeholder="Escolha a imagem do item", options=opcoes)
+
+    async def escolher(j):
+        slug = sel.values[0]
+        if slug not in FOTOS_ITENS:
+            return await aviso(j, "Imagem indisponível.")
+        if produto is not None:
+            atual = item(g, produto["id"])
+            if not atual or atual["tipo"] != "item":
+                return await aviso(j, "Item removido.")
+        else:
+            candidatos = [a for a in catalogo(g, True, "item")
+                          if nome_foto(a["nome"]) == nome_foto(FOTOS_ITENS[slug])]
+            if len(candidatos) > 1:
+                return await aviso(j, "Há cadastros semelhantes. Use Itens e estoque e escolha o cadastro correto.")
+            atual = candidatos[0] if candidatos else None
+        await j.response.send_modal(Form(g, atual, tipo="item", pronta=slug))
+
+    sel.callback = escolher
+    v.add_item(sel)
+    await i.response.send_message("Escolha a foto. Confira os dados antes de salvar.", view=v, ephemeral=True)
+
+
 class Form(discord.ui.Modal):
-    def __init__(self, g, a=None, painel=False, link=False, origem=None, tipo="asa"):
+    def __init__(self, g, a=None, painel=False, link=False, origem=None, tipo="asa", pronta=None):
+        self.pronta = pronta
         self.tipo = a["tipo"] if a else tipo
         super().__init__(
             title="Editar painel" if painel else ("Editar " if a else "Adicionar ") + self.tipo
@@ -782,7 +836,7 @@ class Form(discord.ui.Modal):
             ]
         else:
             campos = [
-                ("Nome", a["nome"] if a else "", 80),
+                ("Nome", a["nome"] if a else FOTOS_ITENS.get(pronta, ""), 80),
                 ("Preço em reais, exemplo 19,90", preco(a)[3:] if a else "", 10),
                 ("Link HTTPS da foto", a["foto"] if a and a["foto"].startswith("https://") else "", 500),
                 ("Quantidade disponível para venda", a["q"] if a else "", 8),
@@ -793,6 +847,8 @@ class Form(discord.ui.Modal):
                 ),
             ]
         for n, (label, value, size) in enumerate(campos):
+            if self.pronta and n in (2,4):
+                continue
             if self.upload and n == 2:
                 self.imagem = discord.ui.FileUpload(min_values=0 if a else 1, max_values=1, required=not a)
                 self.add_item(discord.ui.Label(
@@ -810,7 +866,12 @@ class Form(discord.ui.Modal):
 
     async def on_submit(self, i):
         g = i.guild_id
-        nome, val, url, num, extra = [x.component.value.strip() if isinstance(x.component, discord.ui.TextInput) else "" for x in self.children]
+        campos = [x.component.value.strip() if isinstance(x.component, discord.ui.TextInput) else "" for x in self.children]
+        if self.pronta:
+            nome, val, num = campos
+            url, extra = "", self.a["emoji"] if self.a else ""
+        else:
+            nome, val, url, num, extra = campos
         if (
             not nome
             or not val
@@ -859,7 +920,7 @@ class Form(discord.ui.Modal):
         cents = int(reais) * 100 + int(cent.ljust(2, "0"))
         if not cents:
             return await aviso(i, "O preço precisa ser positivo.")
-        if extra:
+        if extra and not self.pronta:
             em = next(
                 (
                     e
@@ -874,7 +935,16 @@ class Form(discord.ui.Modal):
                 )
             extra = str(em)
         data = None
-        if self.upload:
+        if self.pronta:
+            if self.pronta not in FOTOS_ITENS or self.tipo != "item":
+                return await aviso(i, "Imagem indisponível.")
+            await i.response.defer(ephemeral=True, thinking=True)
+            try:
+                data = await asyncio.to_thread((PASTA_ITENS / (self.pronta + ".png")).read_bytes)
+            except OSError:
+                return await aviso(i, "Não consegui abrir a imagem. Confira a pasta views/itens_mush.")
+            url = f"attachment://asa_{i.id}.png"
+        elif self.upload:
             if self.imagem.values:
                 resultado = await ler_imagem(i, self.imagem.values[0])
                 if not isinstance(resultado, tuple):
@@ -926,7 +996,7 @@ class Form(discord.ui.Modal):
         await aviso(
             i,
             (
-                f"Produto salvo com {num} unidade(s) disponíveis."
+                (f"Produto salvo com {num} unidade(s) disponíveis." + (" Continua fora de venda." if self.a and not self.a["ativa"] else ""))
                 if ok
                 else "O estoque ou cadastro mudou. Abra a edição novamente."
             ),
@@ -986,6 +1056,10 @@ async def detalhes(i, a):
             return await aviso(j, "Produto removido.")
         await j.response.send_modal(Form(g, atual, link=True, origem=j))
 
+    if a["tipo"] == "item":
+        async def trocar(j):
+            await galeria(j, a)
+        botao(v, "Trocar por foto pronta", trocar, 1)
     botao(v, "Editar foto / Estoque", editar, 1)
     botao(v, "Usar link de foto", por_link)
     botao(v, "Retirar de venda" if a["ativa"] else "Recolocar à venda", toggle)
@@ -1069,6 +1143,7 @@ def admin(g):
     botao(v, "Asa por link", novo_link)
     botao(v, "Asas e estoque", gerenciar, 1)
     botao(v, "Adicionar item", novo_item, 3)
+    botao(v, "Fotos prontas do Mush", galeria, 1)
     botao(v, "Item por link", item_link)
     botao(v, "Itens e estoque", itens, 1)
     botao(v, "Retirar de venda", retirar, 4)

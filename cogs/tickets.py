@@ -139,17 +139,21 @@ class Tickets(commands.Cog):
             if canal and ticket and ticket[12] == "Mush" and canal_id not in self._avisados:
                 motivo = "Confira as permissões do bot e o canal privado de históricos."
                 if isinstance(exc, AnexoIncompleto):
-                    motivo = "Um anexo não foi baixado por completo."
+                    motivo = f"{exc}. O canal será preservado para proteger os comprovantes."
                 elif etapa == "excluir canal":
                     motivo = "Histórico salvo. Confira a permissão Gerenciar canais."
                 elif isinstance(exc, RuntimeError) and str(exc).startswith(("Canal de transcripts", "Bot sem permissões")):
                     motivo = str(exc)
                 try:
-                    await canal.send(
-                        f"Pedido encerrado. Falha ao {etapa}. {motivo} "
-                        "Vou tentar de novo em 60 segundos. Não repita a operação de estoque.",
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
+                    texto = (f"Pedido encerrado. Falha ao {etapa}. {motivo} "
+                             "Nova tentativa automática em 60 segundos. Não repita a operação de estoque.")
+                    async for msg in canal.history(limit=50):
+                        if msg.author.id == self.bot.user.id and msg.content.startswith("Pedido encerrado. Falha ao "):
+                            if msg.content != texto:
+                                await msg.edit(content=texto, allowed_mentions=discord.AllowedMentions.none())
+                            break
+                    else:
+                        await canal.send(texto, allowed_mentions=discord.AllowedMentions.none())
                     self._avisados.add(canal_id)
                 except discord.HTTPException:
                     pass
