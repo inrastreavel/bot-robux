@@ -253,8 +253,7 @@ async def abrir_lista(i, editar=False):
         await sincronizar(i.client, i.guild_id)
         await i.followup.send(**lista(i.guild_id, editar=True), ephemeral=True)
     else:
-        await sincronizar(i.client, i.guild_id)
-        await i.followup.send(**lista(i.guild_id), ephemeral=True)
+        await ampliado(i, i.guild_id, inicial=True)
 
 
 class Painel(discord.ui.View):
@@ -387,11 +386,14 @@ def miniatura_catalogo(chave, arquivo):
         return reduzir(row[0])
 
 
-async def ampliado(i, g, p=0):
-    await i.response.defer()
+async def ampliado(i, g, p=0, *, inicial=False):
+    if not inicial:
+        await i.response.defer()
+    cfg = loja(g)
     rows = catalogo(g)
-    if not rows or not loja(g)["catalogo"]:
-        return await i.edit_original_response(attachments=[], **lista(g))
+    if not rows or not cfg["catalogo"]:
+        texto = "Catálogo fechado." if not cfg["catalogo"] else "Nenhuma asa disponível."
+        return await i.edit_original_response(content=texto, attachments=[], embeds=[], view=None)
     p = max(0, min(p, (len(rows)-1)//5))
     v = discord.ui.View(timeout=300)
     embeds, anexos = [], []
@@ -416,15 +418,19 @@ async def ampliado(i, g, p=0):
         await ampliado(j, g, p-1)
     async def proxima(j):
         await ampliado(j, g, p+1)
-    async def normal(j):
-        await j.response.edit_message(attachments=[], **lista(g, p//5))
+    def navegar(label, callback):
+        button = discord.ui.Button(label=label, style=discord.ButtonStyle.secondary, row=1)
+        button.callback = callback
+        v.add_item(button)
+
     if p:
-        botao(v, "Anterior", anterior)
+        navegar("Anterior", anterior)
     if (p+1)*5 < len(rows):
-        botao(v, "Próxima", proxima)
-    botao(v, "Voltar ao menu", normal)
-    await i.edit_original_response(content=f"Escolha pelo número · Página {p+1}/{(len(rows)+4)//5}",
-                                   attachments=anexos, embeds=embeds, view=v)
+        navegar("Próxima", proxima)
+    titulo = "Escolha sua asa pelo número" if cfg["pedidos"] else "Apenas consulta · Pedidos pausados"
+    if len(rows) > 5:
+        titulo += f" · Página {p+1}/{(len(rows)+4)//5}"
+    await i.edit_original_response(content=titulo, attachments=anexos, embeds=embeds, view=v)
 
 
 async def selecionar_asa(i, g, k, p, grande=False):
