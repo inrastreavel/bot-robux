@@ -133,16 +133,48 @@ _carregados = set()
 _trava = asyncio.Lock()
 
 
+from pathlib import Path
+from functools import lru_cache
+import hashlib
+
+# Compara só o desenho do cartaz, sem depender do nome ou preço cadastrado.
+_REFERENCIAS = {'Asa_Estrela.png': '0505014743185450205652213b391747441b514e1b0606020907056761316e6140a0975b493f233e3520201b13000000251720d7cb5aebe294fff279f5e737b8a9664739400e05104a2a47d3c68cfcf9b4fff172fff168fdea7ce3c64a41204150225deac34fffe952fee85ffee34cfee122a273432d01622f0f42d7b36bfed318ffdc32fffc8afaf56aab6ea92b044d130223994f99efbb1bdbb72efbf663fffa539f579212002705000a2f094147223a3d154a7656438e733c340b4205000b',
+'Asa_Urso.png': '111002100e01190a11b8465fbf4653340f120c0b010f0e01010002000000615468b8a4c1be94a636191f00000001000309000f060307ae9db6b5b1c8cbafbe86676e0302040b001019002d36273fc58cb3a9759dd07f96fbe4ec8d83921f003423003c4c256dc2648eb33e5ec68aa3f8eaf7ceabd22e054910001d7c44a7cd95b0902a48d5bdccd7c9d7be94c91706240e001b564070785f7c463952b8b3c386798c5c3f6e0b001808010e13002616003142232249291f1c003011002307000c',
+'Asa_Trono.png': '0b0b0212100203000547445c74768f1310180e0d000d0c0200000400000232274cacb9e1bacdf2696d950a071400000203000a25183799a5cdacc1eaaec0e6aecaf22c27450200070d001c38315e8499d097a3cfa2b1d98d93ca2c184415002c2c09534a37769babd9889dce97a9d4b0bae4604e9c3a006a3c256aa9bcef99add3a4bbe3a1b5da9ba8cbabb7f64e207c2a1b488b89c47871b17771b67571b26b609f6c6bb438245a0800101a003421004054233a57253c2700491b0033070010',
+'Asa_Globo_de_Neve.png': '120f05231d04110d0c150f21120d1f08040c131004110f050200090b06162e27411f1a371d173322183606010f020009080012241b321c172e100c240d0a202116381b0d280900141a0033211334302d444a485b454258463d58200d311d00372b004d300557948daebfb1ead6aed0c199993107563201591d00336204a1c5905be59e33ea8e22d67e3065069e2800440900124e0381804a55a86a20a65d1b833c455705870f001d05000b12002111002f3718253b1b2611003012002306000d',
+'Asa_Boneco_de_Neve.png': '0c0c010f0e010000001211125f494d3d261b0d09010f0b01000000000001000001312a34745c5b5536250101030000000500060000020e051382586f8f6b5f5e45410b040e05000717032126121d5f4451d591a7e4887a81584e0f03171b012a5f344f662d41645568d2d0e9f4d8ce8461557c4d553b0f3e1c06253b005d615b74cbc4e5fedbcb876b66732a563d1e150000013800553626539083a79a766549213747036505020100000011001717002542270e3f260815002512001b000000',
+'Asa_Lobo.png': '09080125221d49454b3633390605070000010a09020a0901000000191417977d97d4d0ec2b27300000000000030000020400070c0a0f8286bbc2bae9837895000000000003050009140126020008717397c8c6ecd2cce6928a9b82798d19042b2a014d190030625f8f8f8bc3ccc1ddd0c6e5886d9e2501482801454600817465955b556ca59cbf8373aa9867bc2501431500247209bb9475b8675b77695e78685091976cc2200b320800114a227272638789829b40334d311b4c4b376213091b',
+'Asa_Helicoptero.png': '0d0c011c18090906080000005631376a42450708000c0c0000000138222b6638435c35378b522e652f3040272d150d13060009000000261f2c7496ad8b7980995a4f84674a190e1912002206030e908387abb5fb9882bee2473f83383108001c2201453f2c458e8631e2617ed0657e933d2f3c192b1b003b2a0740a447885b2e35a8494c88513f724f514c0f731e003d0e0019410375190035411f2a4e28321f03373b00770f011a06000a1200230e00266a490f6e4c0d0d0022120022050008',
+'Asa_Alce.png': '1211021a17020606031a1e211e20234f59622122170f0e010000020000010e1012aaa4a36f6a6d343941040509000002040006000001161415d0baa927221f00000002000403000510001d06030c83746effe7d0544f4e03030708000e10011b240045402a48625552dac1b3eed6bd52454a14002a2c014c2800465f3b831d14215a4a487457495842493a006834015718012852008c280a3f4743532c2535553e5f5400901d01310b00133e016a2701472d1b152e1e13260b3f36015f0b0013'}
+_PASTA = Path(__file__).with_name("asas_png")
+
+
+def desenho(im):
+    from PIL import Image
+    if abs(im.width / im.height - 2/3) < 0.02:
+        w, h = im.size
+        area = (round(w*180/1024), round(h*300/1536),
+                round(w*840/1024), round(h*940/1536))
+        amostra = im.crop(area).convert("RGB").resize((8, 8)).tobytes()
+        erro, nome = min((sum(abs(a-b) for a,b in zip(amostra, bytes.fromhex(ref))) / len(amostra), nome)
+                         for nome,ref in _REFERENCIAS.items())
+        if erro < 9 and (_PASTA / nome).is_file():
+            with Image.open(_PASTA / nome) as png:
+                return png.convert("RGBA")
+    return im
+
+
 def reduzir(dados):
     from PIL import Image, ImageOps
     with Image.open(io.BytesIO(dados)) as im:
         if im.width * im.height > 20000000:
             raise ValueError("Imagem grande demais para a miniatura")
-        img = ImageOps.exif_transpose(im).convert("RGBA")
+        img = desenho(ImageOps.exif_transpose(im).convert("RGBA"))
         box = img.getchannel("A").getbbox()
         if not box:
             raise ValueError("Imagem transparente")
-        img = ImageOps.contain(img.crop(box), (128, 128), Image.Resampling.LANCZOS)
+        img = img.crop(box)
+        img = ImageOps.contain(img, (128, 128), Image.Resampling.LANCZOS)
         base = Image.new("RGBA", (128, 128))
         base.alpha_composite(img, ((128-img.width)//2, (128-img.height)//2))
         out = io.BytesIO()
@@ -152,7 +184,11 @@ def reduzir(dados):
 
 def nome_icone(a):
     m = re.fullmatch(r"attachment://asa_([0-9]+)[.][a-z]+", a["foto"] or "")
-    return "mushfoto_" + m[1] if m else None
+    return "mushfoto_v3_" + m[1] if m else None
+
+
+def nome_anterior(a):
+    return (nome_icone(a) or "").replace("mushfoto_v3_", "mushfoto_")
 
 
 async def preparar_icones(client, g):
@@ -201,18 +237,22 @@ async def descartar(a):
     if not name:
         return
     async with _trava:
-        em = _icones.pop(name, None)
-        if em:
-            try:
-                await em.delete()
-            except discord.HTTPException:
-                log.warning("Miniatura antiga mantida no Discord: %s", name)
+        for name in (name, name.replace("v3_", "v2_"), nome_anterior(a)):
+            em = _icones.pop(name, None)
+            if em:
+                try:
+                    await em.delete()
+                except discord.HTTPException:
+                    log.warning("Miniatura antiga mantida no Discord: %s", name)
 
 
 async def abrir_lista(i, editar=False):
     await i.response.defer(ephemeral=True, thinking=True)
     await sincronizar(i.client, i.guild_id)
-    await i.followup.send(**lista(i.guild_id, editar=editar), ephemeral=True)
+    if editar:
+        await i.followup.send(**lista(i.guild_id, editar=True), ephemeral=True)
+    else:
+        await mostrar_catalogo(i, i.guild_id, 0, inicial=True)
 
 
 class Painel(discord.ui.View):
@@ -315,7 +355,78 @@ async def atualizar(i, mostrar=False):
     )
 
 
-def lista(g, p=0, editar=False):
+POR_PAGINA = 5
+
+
+@lru_cache(maxsize=100)
+def miniatura_catalogo(chave, arquivo):
+    with db() as c:
+        row = c.execute("SELECT dados FROM mush_fotos JOIN asas ON asas.id=asa WHERE asa=? AND foto=?",
+                        (chave, arquivo)).fetchone()
+    if row:
+        return reduzir(row[0])
+
+
+def painel_visual(rows):
+    from PIL import Image, ImageDraw, ImageFont
+    fundo = Image.new("RGB", (720, 128 * len(rows)), "#29292f")
+    d = ImageDraw.Draw(fundo)
+    titulo = ImageFont.load_default(33)
+    detalhe = ImageFont.load_default(26)
+    tem_imagem = False
+    for indice, a in enumerate(rows):
+        y = indice * 128
+        if indice:
+            d.line((134, y, 695, y), fill="#424249", width=2)
+        try:
+            dados = miniatura_catalogo(a["id"], a["foto"]) if nome_icone(a) else None
+        except Exception:
+            dados = None
+            log.exception("Imagem indisponível no catálogo: %s", a["id"])
+        if dados:
+            with Image.open(io.BytesIO(dados)) as im:
+                icon = im.resize((94, 94), Image.Resampling.LANCZOS)
+                fundo.paste(icon, (19, y+17), icon)
+            tem_imagem = True
+        else:
+            d.text((65,y+63), str(indice+1), font=titulo, anchor="mm", fill="#bbb4db")
+        nome = a["nome"]
+        if d.textlength(nome, font=titulo) > 555:
+            while nome and d.textlength(nome+"...", font=titulo) > 555:
+                nome = nome[:-1]
+            nome += "..."
+        d.text((136,y+40), nome, font=titulo, anchor="lm", fill="#ffffff")
+        d.text((136,y+86), preco(a)+" · "+estoque(a), font=detalhe, anchor="lm",
+               fill="#d1d1db" if a["q"] else "#ffa2a2")
+    if tem_imagem:
+        buf = io.BytesIO()
+        fundo.save(buf, "PNG")
+        buf.seek(0)
+        return buf
+
+
+async def mostrar_catalogo(i, g, p, inicial=False):
+    if not inicial:
+        await i.response.defer()
+    pagina = []
+    kwargs = lista(g, p, pagina=pagina)
+    arquivos = []
+    if pagina:
+        try:
+            buf = await asyncio.to_thread(painel_visual, pagina)
+            if buf:
+                nome = "asas_" + hashlib.sha256(buf.getbuffer()).hexdigest()[:12] + ".png"
+                arquivos.append(discord.File(buf, filename=nome))
+                kwargs["embed"] = discord.Embed().set_image(url="attachment://" + nome)
+        except Exception:
+            log.exception("Falha ao montar prévia. Mantendo seletor.")
+    if inicial:
+        await i.followup.send(**kwargs, files=arquivos, ephemeral=True)
+    else:
+        await i.edit_original_response(**kwargs, attachments=arquivos)
+
+
+def lista(g, p=0, editar=False, pagina=None):
     s = loja(g)
     if not editar and not s["catalogo"]:
         return dict(content="Catálogo fechado.", embed=None, view=None)
@@ -327,7 +438,11 @@ def lista(g, p=0, editar=False):
         return dict(
             content="Nenhuma asa cadastrada ou disponível.", embed=None, view=None
         )
-    p = min(p, (len(rows) - 1) // 25)
+    limite = 25 if editar else POR_PAGINA
+    p = max(0, min(p, (len(rows) - 1) // limite))
+    visiveis = rows[p * limite:(p+1) * limite]
+    if pagina is not None:
+        pagina.extend(visiveis)
     v = discord.ui.View(timeout=300)
     sel = discord.ui.Select(
         placeholder="Escolha seu item",
@@ -337,9 +452,10 @@ def lista(g, p=0, editar=False):
                 description=f"{preco(a)} · {estoque(a)}"
                 + ("" if a["ativa"] else " · Oculta"),
                 value=str(a["id"]),
-                emoji=_icones.get(nome_icone(a)) or a["emoji"] or "🪽",
+                emoji=(_icones.get(nome_icone(a)) or _icones.get(nome_anterior(a))
+                       or a["emoji"] or "🪽"),
             )
-            for a in rows[p * 25 : p * 25 + 25]
+            for a in visiveis
         ],
     )
 
@@ -364,7 +480,7 @@ def lista(g, p=0, editar=False):
             )
 
         async def voltar(j):
-            await j.response.edit_message(attachments=[], **lista(g, p))
+            await mostrar_catalogo(j, g, p)
 
         botao(w, "Confirmar compra", sim, 3, not ok)
         botao(w, "Cancelar", nao, 4)
@@ -383,14 +499,18 @@ def lista(g, p=0, editar=False):
     v.add_item(sel)
 
     async def anterior(i):
+        if not editar:
+            return await mostrar_catalogo(i, g, p - 1)
         await i.response.edit_message(**lista(g, p - 1, editar))
 
     async def proxima(i):
+        if not editar:
+            return await mostrar_catalogo(i, g, p + 1)
         await i.response.edit_message(**lista(g, p + 1, editar))
 
     if p:
         botao(v, "Anterior", anterior)
-    if len(rows) > (p + 1) * 25:
+    if len(rows) > (p + 1) * limite:
         botao(v, "Próxima", proxima)
     return dict(
         content=(
@@ -402,7 +522,7 @@ def lista(g, p=0, editar=False):
                 else "Apenas consulta · Pedidos pausados"
             )
         )
-        + f" · Página {p+1}/{(len(rows)+24)//25}",
+        + f" · Página {p+1}/{(len(rows)+limite-1)//limite}",
         embed=None,
         view=v,
     )
