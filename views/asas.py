@@ -135,7 +135,7 @@ _trava = asyncio.Lock()
 
 from pathlib import Path
 from functools import lru_cache
-import hashlib
+import unicodedata
 
 # Compara só o desenho do cartaz, sem depender do nome ou preço cadastrado.
 _REFERENCIAS = {'Asa_Estrela.png': '0505014743185450205652213b391747441b514e1b0606020907056761316e6140a0975b493f233e3520201b13000000251720d7cb5aebe294fff279f5e737b8a9664739400e05104a2a47d3c68cfcf9b4fff172fff168fdea7ce3c64a41204150225deac34fffe952fee85ffee34cfee122a273432d01622f0f42d7b36bfed318ffdc32fffc8afaf56aab6ea92b044d130223994f99efbb1bdbb72efbf663fffa539f579212002705000a2f094147223a3d154a7656438e733c340b4205000b',
@@ -170,7 +170,8 @@ def reduzir(dados):
         if im.width * im.height > 20000000:
             raise ValueError("Imagem grande demais para a miniatura")
         img = desenho(ImageOps.exif_transpose(im).convert("RGBA"))
-        box = img.getchannel("A").getbbox()
+        alpha = img.getchannel("A")
+        box = alpha.point(lambda x: 255 if x >= 40 else 0).getbbox() or alpha.getbbox()
         if not box:
             raise ValueError("Imagem transparente")
         img = img.crop(box)
@@ -248,11 +249,12 @@ async def descartar(a):
 
 async def abrir_lista(i, editar=False):
     await i.response.defer(ephemeral=True, thinking=True)
-    await sincronizar(i.client, i.guild_id)
     if editar:
+        await sincronizar(i.client, i.guild_id)
         await i.followup.send(**lista(i.guild_id, editar=True), ephemeral=True)
     else:
-        await mostrar_catalogo(i, i.guild_id, 0, inicial=True)
+        await sincronizar(i.client, i.guild_id)
+        await i.followup.send(**lista(i.guild_id), ephemeral=True)
 
 
 class Painel(discord.ui.View):
@@ -355,7 +357,25 @@ async def atualizar(i, mostrar=False):
     )
 
 
-POR_PAGINA = 5
+def chave_nome(nome):
+    return " ".join(unicodedata.normalize("NFC", nome).casefold().split())
+
+
+def catalogo(g, editar=False):
+    with db() as c:
+        rows = c.execute("SELECT * FROM asas WHERE g=? AND (ativa OR ?) ORDER BY id", (g, editar)).fetchall()
+    if editar:
+        return rows
+    # A foto enviada mais recentemente tem o maior ID de interação.
+    unicos = {}
+    def ordem(a):
+        m = re.search(r"asa_(\d+)", a["foto"] or "")
+        return (int(m[1]) if m else 0, a["id"])
+    for a in rows:
+        chave = chave_nome(a["nome"])
+        if chave not in unicos or ordem(a) > ordem(unicos[chave]):
+            unicos[chave] = a
+    return list(unicos.values())
 
 
 @lru_cache(maxsize=100)
@@ -367,82 +387,96 @@ def miniatura_catalogo(chave, arquivo):
         return reduzir(row[0])
 
 
-def painel_visual(rows):
-    from PIL import Image, ImageDraw, ImageFont
-    fundo = Image.new("RGB", (720, 128 * len(rows)), "#29292f")
-    d = ImageDraw.Draw(fundo)
-    titulo = ImageFont.load_default(33)
-    detalhe = ImageFont.load_default(26)
-    tem_imagem = False
-    for indice, a in enumerate(rows):
-        y = indice * 128
-        if indice:
-            d.line((134, y, 695, y), fill="#424249", width=2)
-        try:
-            dados = miniatura_catalogo(a["id"], a["foto"]) if nome_icone(a) else None
-        except Exception:
-            dados = None
-            log.exception("Imagem indisponível no catálogo: %s", a["id"])
-        if dados:
-            with Image.open(io.BytesIO(dados)) as im:
-                icon = im.resize((94, 94), Image.Resampling.LANCZOS)
-                fundo.paste(icon, (19, y+17), icon)
-            tem_imagem = True
-        else:
-            d.text((65,y+63), str(indice+1), font=titulo, anchor="mm", fill="#bbb4db")
-        nome = a["nome"]
-        if d.textlength(nome, font=titulo) > 555:
-            while nome and d.textlength(nome+"...", font=titulo) > 555:
-                nome = nome[:-1]
-            nome += "..."
-        d.text((136,y+40), nome, font=titulo, anchor="lm", fill="#ffffff")
-        d.text((136,y+86), preco(a)+" · "+estoque(a), font=detalhe, anchor="lm",
-               fill="#d1d1db" if a["q"] else "#ffa2a2")
-    if tem_imagem:
-        buf = io.BytesIO()
-        fundo.save(buf, "PNG")
-        buf.seek(0)
-        return buf
+async def ampliado(i, g, p=0):
+    await i.response.defer()
+    rows = catalogo(g)
+    if not rows or not loja(g)["catalogo"]:
+        return await i.edit_original_response(attachments=[], **lista(g))
+    p = max(0, min(p, (len(rows)-1)//5))
+    v = discord.ui.View(timeout=300)
+    embeds, anexos = [], []
+    for n, a in enumerate(rows[p*5:p*5+5], 1):
+        e = discord.Embed(title=f"{n}. {a['nome']}", description=f"{preco(a)} · {estoque(a)}", color=0xBA85EB)
+        if nome_icone(a):
+            try:
+                png = await asyncio.to_thread(miniatura_catalogo, a["id"], a["foto"])
+                if png:
+                    nome = f"icone_{a['id']}_{i.id}.png"
+                    anexos.append(discord.File(io.BytesIO(png), filename=nome))
+                    e.set_thumbnail(url="attachment://" + nome)
+            except Exception:
+                log.exception("Não foi possível exibir a asa %s", a["id"])
+        elif (a["foto"] or "").startswith("https://"):
+            e.set_thumbnail(url=a["foto"])
+        embeds.append(e)
+        async def selecionar(j, k=a["id"]):
+            await selecionar_asa(j, g, k, p, True)
+        botao(v, str(n), selecionar, 1)
+    async def anterior(j):
+        await ampliado(j, g, p-1)
+    async def proxima(j):
+        await ampliado(j, g, p+1)
+    async def normal(j):
+        await j.response.edit_message(attachments=[], **lista(g, p//5))
+    if p:
+        botao(v, "Anterior", anterior)
+    if (p+1)*5 < len(rows):
+        botao(v, "Próxima", proxima)
+    botao(v, "Voltar ao menu", normal)
+    await i.edit_original_response(content=f"Escolha pelo número · Página {p+1}/{(len(rows)+4)//5}",
+                                   attachments=anexos, embeds=embeds, view=v)
 
 
-async def mostrar_catalogo(i, g, p, inicial=False):
-    if not inicial:
-        await i.response.defer()
-    pagina = []
-    kwargs = lista(g, p, pagina=pagina)
-    arquivos = []
-    if pagina:
-        try:
-            buf = await asyncio.to_thread(painel_visual, pagina)
-            if buf:
-                nome = "asas_" + hashlib.sha256(buf.getbuffer()).hexdigest()[:12] + ".png"
-                arquivos.append(discord.File(buf, filename=nome))
-                kwargs["embed"] = discord.Embed().set_image(url="attachment://" + nome)
-        except Exception:
-            log.exception("Falha ao montar prévia. Mantendo seletor.")
-    if inicial:
-        await i.followup.send(**kwargs, files=arquivos, ephemeral=True)
-    else:
-        await i.edit_original_response(**kwargs, attachments=arquivos)
+async def selecionar_asa(i, g, k, p, grande=False):
+    a = item(g, k)
+    if not a or not any(x["id"] == k for x in catalogo(g)):
+        return await aviso(i, "Item indisponível. Abra o catálogo novamente.")
+    cfg = loja(g)
+    if not cfg["catalogo"] or not a["ativa"]:
+        return await aviso(i, "Item indisponível.")
+    ok = bool(cfg["pedidos"] and a["q"])
+    w = discord.ui.View(timeout=180)
+
+    async def sim(j):
+        await comprar(j, a)
+
+    async def nao(j):
+        await j.response.edit_message(
+            content="Compra cancelada.", attachments=[], embed=None, view=None
+        )
+
+    async def voltar(j):
+        if grande:
+            return await ampliado(j, g, p)
+        await j.response.edit_message(attachments=[], **lista(g, p))
+
+    botao(w, "Confirmar compra", sim, 3, not ok)
+    botao(w, "Cancelar", nao, 4)
+    botao(w, "Voltar", voltar)
+    await i.response.edit_message(
+        content=None,
+        embed=card(
+            a,
+            estoque(a)
+            + (" · Confirmar compra?" if ok else " · Compra indisponível"),
+        ),
+        view=w, **foto(a),
+    )
 
 
-def lista(g, p=0, editar=False, pagina=None):
+def lista(g, p=0, editar=False):
     s = loja(g)
     if not editar and not s["catalogo"]:
         return dict(content="Catálogo fechado.", embed=None, view=None)
-    with db() as c:
-        rows = c.execute(
-            "SELECT * FROM asas WHERE g=? AND (ativa OR ?) ORDER BY id", (g, editar)
-        ).fetchall()
+    rows = catalogo(g, editar)
+    ativos = {a["id"] for a in catalogo(g)} if editar else set()
     if not rows:
         return dict(
             content="Nenhuma asa cadastrada ou disponível.", embed=None, view=None
         )
-    limite = 25 if editar else POR_PAGINA
+    limite = 25
     p = max(0, min(p, (len(rows) - 1) // limite))
     visiveis = rows[p * limite:(p+1) * limite]
-    if pagina is not None:
-        pagina.extend(visiveis)
     v = discord.ui.View(timeout=300)
     sel = discord.ui.Select(
         placeholder="Escolha seu item",
@@ -450,9 +484,9 @@ def lista(g, p=0, editar=False, pagina=None):
             discord.SelectOption(
                 label=a["nome"],
                 description=f"{preco(a)} · {estoque(a)}"
-                + ("" if a["ativa"] else " · Oculta"),
+                + (" · Oculta" if not a["ativa"] else " · Duplicada" if editar and a["id"] not in ativos else ""),
                 value=str(a["id"]),
-                emoji=(_icones.get(nome_icone(a)) or _icones.get(nome_anterior(a))
+                emoji=(_icones.get(nome_icone(a))
                        or a["emoji"] or "🪽"),
             )
             for a in visiveis
@@ -465,47 +499,19 @@ def lista(g, p=0, editar=False, pagina=None):
             return await aviso(i, "Item removido.")
         if editar:
             return await detalhes(i, a)
-        cfg = loja(g)
-        if not cfg["catalogo"] or not a["ativa"]:
-            return await aviso(i, "Item indisponível.")
-        ok = bool(cfg["pedidos"] and a["q"])
-        w = discord.ui.View(timeout=180)
-
-        async def sim(j):
-            await comprar(j, a)
-
-        async def nao(j):
-            await j.response.edit_message(
-                content="Compra cancelada.", attachments=[], embed=None, view=None
-            )
-
-        async def voltar(j):
-            await mostrar_catalogo(j, g, p)
-
-        botao(w, "Confirmar compra", sim, 3, not ok)
-        botao(w, "Cancelar", nao, 4)
-        botao(w, "Voltar", voltar)
-        await i.response.edit_message(
-            content=None,
-            embed=card(
-                a,
-                estoque(a)
-                + (" · Confirmar compra?" if ok else " · Compra indisponível"),
-            ),
-            view=w, **foto(a),
-        )
+        await selecionar_asa(i, g, a["id"], p)
 
     sel.callback = escolher
     v.add_item(sel)
+    if not editar:
+        async def ampliar(i):
+            await ampliado(i, g, p*5)
+        botao(v, "Ver maiores", ampliar)
 
     async def anterior(i):
-        if not editar:
-            return await mostrar_catalogo(i, g, p - 1)
         await i.response.edit_message(**lista(g, p - 1, editar))
 
     async def proxima(i):
-        if not editar:
-            return await mostrar_catalogo(i, g, p + 1)
         await i.response.edit_message(**lista(g, p + 1, editar))
 
     if p:
@@ -522,7 +528,7 @@ def lista(g, p=0, editar=False, pagina=None):
                 else "Apenas consulta · Pedidos pausados"
             )
         )
-        + f" · Página {p+1}/{(len(rows)+limite-1)//limite}",
+        + (f" · Página {p+1}/{(len(rows)+limite-1)//limite}" if len(rows)>limite else ""),
         embed=None,
         view=v,
     )
@@ -664,10 +670,11 @@ async def ler_imagem(i, a):
 
 
 class Form(discord.ui.Modal):
-    def __init__(self, g, a=None, painel=False, link=False):
+    def __init__(self, g, a=None, painel=False, link=False, origem=None):
         super().__init__(
             title="Editar painel" if painel else "Editar asa" if a else "Adicionar asa"
         )
+        self.origem = origem
         self.upload = not painel and not link
         self.a = a
         self.painel = painel
@@ -787,6 +794,12 @@ class Form(discord.ui.Modal):
                 return await aviso(i, "Selecione uma foto.")
         dados = (nome, cents, url, int(num), extra, g)
         with db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            if not self.a or chave_nome(nome) != chave_nome(self.a["nome"]):
+                if any(chave_nome(row[0]) == chave_nome(nome)
+                       for row in c.execute("SELECT nome FROM asas WHERE g=?", (g,))):
+                    c.rollback()
+                    return await aviso(i, "Essa asa já existe. Use Asas e estoque → Editar foto / Estoque.")
             if self.a:
                 ok = c.execute(
                     "UPDATE asas SET nome=?,preco=?,foto=?,q=?,emoji=?,rev=rev+1 WHERE g=? AND id=? AND rev=?",
@@ -804,6 +817,15 @@ class Form(discord.ui.Modal):
                     c.execute("INSERT OR REPLACE INTO mush_fotos VALUES(?,?)", (key, data))
                 elif not self.upload:
                     c.execute("DELETE FROM mush_fotos WHERE asa=?", (key,))
+        if ok and self.a and not i.response.is_done():
+            await i.response.defer(ephemeral=True, thinking=True)
+        if ok and self.a and self.origem is not None:
+            atual = item(g, key)
+            if atual:
+                try:
+                    await self.origem.edit_original_response(content=None, embed=card(atual, estoque(atual)), **foto(atual))
+                except discord.HTTPException:
+                    log.warning("Reabra o painel para ver a atualização.")
         if ok and self.a and url != self.a["foto"]:
             asyncio.create_task(descartar(self.a))
         if ok and data is not None:
@@ -824,7 +846,10 @@ async def detalhes(i, a):
     v = discord.ui.View(timeout=240)
 
     async def editar(j):
-        await j.response.send_modal(Form(g, item(g, k)))
+        atual = item(g, k)
+        if not atual:
+            return await aviso(j, "Essa asa foi removida.")
+        await j.response.send_modal(Form(g, atual, origem=j))
 
     async def toggle(j):
         with db() as c:
@@ -856,7 +881,10 @@ async def detalhes(i, a):
         await j.response.edit_message(content="Remover esta asa?", view=w)
 
     async def por_link(j):
-        await j.response.send_modal(Form(g, item(g, k), link=True))
+        atual = item(g, k)
+        if not atual:
+            return await aviso(j, "Essa asa foi removida.")
+        await j.response.send_modal(Form(g, atual, link=True, origem=j))
 
     botao(v, "Editar foto / Estoque", editar, 1)
     botao(v, "Usar link de foto", por_link)
