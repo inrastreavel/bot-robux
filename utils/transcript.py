@@ -74,6 +74,35 @@ async def salvar_anexo(attachment, path):
         tmp.unlink(missing_ok=True)
 
 
+async def salvar_anexo_ticket(channel, msg, attachment, path):
+    # O arquivo do próprio produto pode ser recuperado mesmo se a CDN falhar.
+    # Só aceita exatamente a foto do pedido vinculada a esta mensagem do bot.
+    if msg.author.id == channel.guild.me.id and attachment.filename.startswith("asa_"):
+        async with aiosqlite.connect(str(DATABASE)) as db:
+            existe = await (await db.execute(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('mush_fotos','asas','reservas')"
+            )).fetchone()
+            if existe[0] == 3:
+                row = await (await db.execute(
+                    """SELECT f.dados FROM reservas r JOIN asas a ON r.asa=a.id
+                       JOIN mush_fotos f ON f.asa=a.id
+                       WHERE r.canal=? AND a.foto=? AND length(f.dados)=?""",
+                    (channel.id, "attachment://" + attachment.filename, attachment.size)
+                )).fetchone()
+                if row:
+                    await asyncio.to_thread(path.write_bytes, row[0])
+                    return
+    try:
+        await salvar_anexo(attachment, path)
+    except AnexoIncompleto:
+        # Atualiza a URL assinada sem descartar comprovantes nem aceitar arquivos parciais.
+        nova = await channel.fetch_message(msg.id)
+        atual = next((a for a in nova.attachments if a.id == attachment.id and a.size == attachment.size), None)
+        if atual is None:
+            raise
+        await salvar_anexo(atual, path)
+
+
 async def gerar_transcript(channel, pasta):
     pasta = Path(pasta)
     anexos = pasta / 'anexos'
@@ -105,7 +134,7 @@ async def gerar_transcript(channel, pasta):
                     suffix = '.bin'
                 local = f'{attachment.id}{suffix}'
                 path = anexos / local
-                await salvar_anexo(attachment, path)
+                await salvar_anexo_ticket(channel, msg, attachment, path)
                 files += 1
                 rel = 'anexos/' + local
                 mime = attachment.content_type or mimetypes.guess_type(attachment.filename)[0] or ''
