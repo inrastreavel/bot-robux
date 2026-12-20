@@ -36,8 +36,23 @@ class Tickets(commands.Cog):
     async def on_ready(self):
         if not self._paineis_atualizados:
             self._paineis_atualizados = True
-            from views.asas import atualizar_botoes
-            await atualizar_botoes(self.bot)
+            from views.asas import atualizar_botoes, recuperar_aberturas
+            await asyncio.gather(atualizar_botoes(self.bot), recuperar_aberturas(self.bot))
+
+    @app_commands.command(name="repararmush", description="Recuperar a abertura deste ticket do Mush sem refazer a compra.")
+    async def repararmush(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if not await is_staff(interaction) or not isinstance(interaction.channel, discord.TextChannel):
+            return await interaction.followup.send("Apenas a equipe pode reparar um ticket do Mush.", ephemeral=True)
+        from views.asas import garantir_abertura
+        try:
+            resultado = await garantir_abertura(interaction.channel, manual=True)
+        except discord.Forbidden:
+            resultado = "Confira Ver canal, Ler histórico, Enviar mensagens, Inserir links e Anexar arquivos."
+        except Exception:
+            logger.exception("Erro ao reparar o ticket Mush %s", interaction.channel_id)
+            resultado = "Falha ao recuperar a abertura. Confira o log do bot."
+        await interaction.followup.send(resultado, ephemeral=True)
 
     async def fechar_mush(self, canal_id):
         ticket = await buscar_ticket(canal_id)
