@@ -1,14 +1,16 @@
 import io
+from weakref import WeakValueDictionary
+from types import SimpleNamespace
 import sqlite3, re, discord, logging
 from contextlib import contextmanager
 from database.database import DATABASE
 from database.configuracoes import obter_configuracoes
-from database.tickets import criar_ticket
 from utils.permissions import is_staff
 from utils.ticket_support import (
     montar_overwrites_ticket,
     montar_mencoes_abertura,
     enviar_pix_automatico,
+    eh_anexo_comprovante,
 )
 
 PATH = DATABASE
@@ -39,6 +41,11 @@ def init():
  CREATE UNIQUE INDEX IF NOT EXISTS uma_reserva ON reservas(g,cliente) WHERE estado='aberto';
  CREATE TABLE IF NOT EXISTS paineis(g INTEGER,canal INTEGER,msg INTEGER PRIMARY KEY);
  """)
+        colunas = {row[1] for row in c.execute("PRAGMA table_info(reservas)")}
+        for coluna, tipo in (("nome_compra", "TEXT"), ("foto_compra", "TEXT"),
+                             ("preco_compra", "INTEGER"), ("abertura_ok", "INTEGER DEFAULT 0 NOT NULL")):
+            if coluna not in colunas:
+                c.execute(f"ALTER TABLE reservas ADD COLUMN {coluna} {tipo}")
         if "tipo" not in {x[1] for x in c.execute("PRAGMA table_info(asas)")}:
             c.execute("ALTER TABLE asas ADD COLUMN tipo TEXT NOT NULL DEFAULT 'asa'")
         c.execute("CREATE INDEX IF NOT EXISTS produtos_mush ON asas(g,tipo,ativa)")
@@ -55,7 +62,7 @@ def item(g, k):
         return c.execute("SELECT * FROM asas WHERE g=? AND id=?", (g, k)).fetchone()
 
 
-def reservar(g, u, ch, a):
+def reservar(g, u, ch, a, *, registrar=False):
     with db() as c:
         cur = c.execute(
             """UPDATE asas SET q=q-1,rev=rev+1 WHERE g=? AND id=? AND q>0 AND ativa AND preco=? AND nome=? AND foto=?
@@ -66,9 +73,16 @@ def reservar(g, u, ch, a):
         if not cur.rowcount:
             return False
         c.execute(
-            "INSERT INTO reservas(canal,g,cliente,asa) VALUES(?,?,?,?)",
-            (ch, g, u, a["id"]),
+            """INSERT INTO reservas(canal,g,cliente,asa,nome_compra,preco_compra,foto_compra)
+               VALUES(?,?,?,?,?,?,?)""",
+            (ch, g, u, a["id"], a["nome"], a["preco"], a["foto"]),
         )
+        if registrar:
+            # Ticket e reserva são gravados juntos, mesmo se o processo for reiniciado.
+            c.execute("""INSERT INTO tickets(canal_id,user_id,categoria,robux,valor,vip,desconto,
+                desconto_aplicado,status,criado_em,metodo_compra,robux_gamepass,vip_use_counted)
+                VALUES(?,?,?,0,?,0,0,0,'Aguardando',datetime('now','localtime'),'Mush',0,0)""",
+                (ch, u, "Itens do Mush" if a["tipo"] == "item" else "Asas Mush", a["preco"]/100))
         return True
 
 
@@ -849,75 +863,218 @@ async def finalizar(i, cancelar):
         await fila.fechar_mush(i.channel_id)
 
 
+_aberturas = WeakValueDictionary()
+_INSTRUCAO = "Envie o comprovante neste ticket. A equipe confirmará a entrega."
+
+
+def _pedido_aberto(g, canal):
+    with db() as c:
+        compra = c.execute("""
+            SELECT r.cliente, a.id, COALESCE(r.nome_compra, a.nome) AS nome,
+                   COALESCE(r.preco_compra, CAST(ROUND(t.valor * 100) AS INTEGER)) AS preco,
+                   COALESCE(r.foto_compra, a.foto) AS foto, a.foto AS foto_atual,
+                   r.abertura_ok, l.comprovante
+              FROM reservas r JOIN tickets t ON t.canal_id=r.canal AND t.user_id=r.cliente
+              JOIN asas a ON a.id=r.asa AND a.g=r.g
+              LEFT JOIN mush_liberacoes l ON l.canal=r.canal
+             WHERE r.g=? AND r.canal=? AND r.estado='aberto' AND t.metodo_compra='Mush'
+               AND t.fechar_em IS NULL AND lower(t.status) NOT IN ('fechado','finalizado')
+        """, (g, canal)).fetchone()
+    return compra
+
+
+def _config_mush(g, config):
+    cfg = dict(config)
+    cargos = loja(g)["cargos"]
+    if cargos:
+        cfg["ticket_role_ids"] = [int(x) for x in cargos.split()]
+    return cfg
+
+
+async def _mensagens_pedido(canal, cliente):
+    painel, pix, comprovante = None, False, False
+    async for msg in canal.history(limit=None, oldest_first=True):
+        if msg.author.id == cliente and any(eh_anexo_comprovante(x) for x in msg.attachments):
+            comprovante = True
+        if msg.author.id != canal.guild.me.id:
+            continue
+        ids = {getattr(b, "custom_id", "") or "" for linha in msg.components
+               for b in getattr(linha, "children", ())}
+        if "mush:entrega" in ids or "mush:cancelar" in ids:
+            painel = msg
+        if (any(x.startswith("campany:copiar_pix:") for x in ids)
+                or "PAGAMENTO VIA PIX" in msg.content
+                or "chaves PIX ainda não foram configuradas" in msg.content):
+            pix = True
+        if painel and pix:
+            break
+    return painel, pix, comprovante
+
+
+async def _publicar_produto(canal, a, config):
+    cliente = canal.guild.get_member(a["cliente"]) or SimpleNamespace(mention=f"<@{a['cliente']}>")
+    mencoes, permitidas = montar_mencoes_abertura(canal.guild, cliente, config)
+    # A imagem é adicionada na mesma mensagem depois do envio dos controles.
+    instrucao = "Comprovante recebido. Aguarde a conferência da equipe." if a["comprovante"] else _INSTRUCAO
+    embed = card(a, instrucao).set_image(url=None)
+    try:
+        return await canal.send(mencoes, embed=embed, view=Equipe(), allowed_mentions=permitidas)
+    except discord.HTTPException as exc:
+        if exc.status not in (400, 403):
+            raise
+        log.warning("Mush %s: cartão recusado (%s), enviando texto", canal.id, exc.code)
+        texto = f"{mencoes}\n**{nome_produto(a)}**\n**{preco(a)}** · 1 unidade\n{instrucao}"
+        return await canal.send(texto, view=Equipe(), allowed_mentions=permitidas)
+
+
+async def _completar_imagem(msg, a):
+    if msg.attachments or any(e.image.url for e in msg.embeds):
+        return True
+    if not a["foto"]:
+        return False
+    arquivo = a["foto"].startswith("attachment://")
+    if arquivo and a["foto"] != a["foto_atual"]:
+        return False
+    extra = foto(a) if arquivo else {}
+    if arquivo and not extra.get("attachments"):
+        return False
+    if msg.embeds:
+        extra["embed"] = msg.embeds[0].copy().set_image(url=a["foto"])
+    elif not arquivo:
+        return False
+    await msg.edit(**extra)
+    return True
+
+
+async def garantir_abertura(canal, *, novo=False, manual=False):
+    trava = _aberturas.setdefault(canal.id, asyncio.Lock())
+    async with trava:
+        g = canal.guild.id
+        a = _pedido_aberto(g, canal.id)
+        if not a:
+            return "Não encontrei um pedido Mush aberto com reserva neste canal."
+        if a["abertura_ok"] and not manual:
+            return "O ticket já foi preparado."
+        if not novo:
+            if canal.topic != f"Mush {a['cliente']}" or canal.permissions_for(canal.guild.default_role).view_channel:
+                return "Confira o tópico original e a privacidade deste ticket antes de reparar."
+            if not canal.permissions_for(canal.guild.me).read_message_history:
+                return "O bot precisa de Ler histórico de mensagens para evitar envios repetidos."
+
+        cfg = _config_mush(g, await obter_configuracoes())
+        painel, pix, comprovante = (None, False, False) if novo else await _mensagens_pedido(canal, a["cliente"])
+        if not _pedido_aberto(g, canal.id):
+            return "O pedido já foi encerrado."
+        ja_enviou = bool(a["comprovante"] or comprovante)
+        if painel is None:
+            if ja_enviou and not manual:
+                return "Use /repararmush no ticket para recuperar os controles."
+            painel = await _publicar_produto(canal, a, cfg)
+
+        # A imagem não pode atrasar a cobrança. Não repetir o PIX depois de resposta do comprador.
+        falhas = []
+        if not pix and not ja_enviou:
+            try:
+                atual = _pedido_aberto(g, canal.id)
+                if not atual:
+                    return "O pedido já foi encerrado."
+                if not atual["comprovante"]:
+                    await enviar_pix_automatico(canal, cfg, a["preco"] / 100, "Mush")
+            except Exception:
+                log.exception("Mush %s: falha ao enviar PIX", canal.id)
+                falhas.append("PIX")
+        try:
+            if not await _completar_imagem(painel, a):
+                falhas.append("foto")
+        except Exception:
+            log.exception("Mush %s: falha ao anexar foto do produto", canal.id)
+            falhas.append("foto")
+        if falhas:
+            return "Pendente: " + " e ".join(falhas) + ". A equipe pode usar /repararmush no ticket."
+        with db() as c:
+            c.execute("UPDATE reservas SET abertura_ok=1 WHERE canal=? AND estado='aberto'", (canal.id,))
+        return "Painel conferido. Nenhuma reserva adicional foi feita."
+
+
+async def recuperar_aberturas(bot):
+    with db() as c:
+        pendentes = c.execute("""SELECT r.canal, r.g FROM reservas r JOIN tickets t
+                              ON t.canal_id=r.canal AND t.user_id=r.cliente
+                              WHERE r.estado='aberto' AND r.abertura_ok=0
+                              AND t.metodo_compra='Mush' AND t.fechar_em IS NULL""").fetchall()
+    for r in pendentes:
+        try:
+            canal = bot.get_channel(r["canal"]) or await bot.fetch_channel(r["canal"])
+            if canal.guild.id == r["g"]:
+                estado = await garantir_abertura(canal)
+                log.info("Mush %s: %s", canal.id, estado)
+        except Exception:
+            log.exception("Mush %s: falha ao restaurar a abertura", r["canal"])
+
+
 async def comprar(i, a):
     if not i.response.is_done():
         await i.response.defer()
     g = i.guild_id
-    cfg = dict(await obter_configuracoes())
-    s = loja(g)
-    if s["cargos"]:
-        cfg["ticket_role_ids"] = [int(x) for x in s["cargos"].split()]
-    cat = i.guild.get_channel(
-        s["categoria"] or int(cfg.get("category_tickets_id") or 0)
-    )
 
     async def fim(t):
         await i.edit_original_response(attachments=[], view=mensagem_catalogo(t))
 
-    if not isinstance(cat, discord.CategoryChannel):
-        return await fim("A equipe precisa configurar a categoria dos tickets.")
     with db() as c:
         r = c.execute(
             "SELECT canal FROM reservas WHERE g=? AND cliente=? AND estado='aberto'",
             (g, i.user.id),
         ).fetchone()
     if r:
+        ch = i.guild.get_channel(r[0])
+        if isinstance(ch, discord.TextChannel):
+            try:
+                await garantir_abertura(ch)
+            except Exception:
+                log.exception("Mush %s: falha ao recuperar pedido aberto", r[0])
         return await fim(f"Você já tem um pedido aberto em <#{r[0]}>.")
+
+    cfg = _config_mush(g, await obter_configuracoes())
+    s = loja(g)
+    cat = i.guild.get_channel(s["categoria"] or int(cfg.get("category_tickets_id") or 0))
+    if not isinstance(cat, discord.CategoryChannel):
+        return await fim("A equipe precisa configurar a categoria dos tickets.")
     if not s["catalogo"] or not s["pedidos"]:
         return await fim("Pedidos pausados.")
     prefixo = "itens" if a["tipo"] == "item" else "asas"
     ch = None
     try:
         perms = await montar_overwrites_ticket(i.guild, i.user, cfg)
+        if i.guild.me in perms:
+            perms[i.guild.me].embed_links = True
         ch = await i.guild.create_text_channel(
-            name=f"{prefixo}-{i.user.id}",
-            category=cat,
-            overwrites=perms,
-            topic=f"Mush {i.user.id}",
+            name=f"{prefixo}-{i.user.id}", category=cat, overwrites=perms, topic=f"Mush {i.user.id}"
         )
-        if not reservar(g, i.user.id, ch.id, a):
-            await ch.delete()
-            return await fim(
-                "Pedido indisponível ou já aberto. Consulte o catálogo novamente."
-            )
-        await criar_ticket(
-            ch.id, i.user.id, ("Itens do Mush" if prefixo=="itens" else "Asas Mush"), 0, a["preco"] / 100, False, 0, False, "Mush"
-        )
-        mentions, allow = montar_mencoes_abertura(i.guild, i.user, cfg)
-        await ch.send(
-            mentions,
-            embed=card(
-                a, "Envie o comprovante neste ticket. A equipe confirmará a entrega."
-            ),
-            view=Equipe(), **foto(a, envio=True),
-            allowed_mentions=allow,
-        )
+        reservado = await asyncio.to_thread(reservar, g, i.user.id, ch.id, a, registrar=True)
     except Exception:
-        log.exception("Erro ao abrir pedido Mush")
+        log.exception("Mush: falha ao criar canal ou registrar reserva")
+        reservado = False
+    if not reservado:
         if ch:
-            encerrar(ch.id, True)
             try:
-                await ch.delete()
+                await ch.delete(reason="Sem reserva de produto")
             except discord.HTTPException:
-                pass
-        return await fim(
-            "Falha ao abrir o ticket. Nenhuma unidade foi descontada. Avise a equipe."
-        )
+                log.exception("Falha ao remover canal sem reserva %s", ch.id)
+        return await fim("Não foi possível abrir o ticket. Confira o estoque e os pedidos abertos.")
+
+    # A reserva já existe. Uma falha de rede não deve apagar o pedido nem cobrar de novo.
     try:
-        await enviar_pix_automatico(ch, cfg, a["preco"] / 100, "Mush")
+        try:
+            resultado = await garantir_abertura(ch, novo=True)
+        except (discord.HTTPException, OSError, asyncio.TimeoutError):
+            log.warning("Mush %s: verificando mensagens após falha no envio", ch.id, exc_info=True)
+            await asyncio.sleep(1)
+            resultado = await garantir_abertura(ch)
     except Exception:
-        log.exception("Falha no envio do PIX")
-    await fim(f"Uma unidade reservada. Acesse {ch.mention}.")
+        log.exception("Mush %s: falha no envio da abertura", ch.id)
+        resultado = "Pendente: avise a equipe para usar /repararmush neste canal."
+    detalhe = f"\n{resultado}" if not resultado.startswith("Painel conferido.") else ""
+    await fim(f"Uma unidade reservada. Acesse {ch.mention}.{detalhe}")
 
 
 async def ler_imagem(i, a):
