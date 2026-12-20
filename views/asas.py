@@ -37,6 +37,9 @@ def init():
  CREATE UNIQUE INDEX IF NOT EXISTS uma_reserva ON reservas(g,cliente) WHERE estado='aberto';
  CREATE TABLE IF NOT EXISTS paineis(g INTEGER,canal INTEGER,msg INTEGER PRIMARY KEY);
  """)
+        if "tipo" not in {x[1] for x in c.execute("PRAGMA table_info(asas)")}:
+            c.execute("ALTER TABLE asas ADD COLUMN tipo TEXT NOT NULL DEFAULT 'asa'")
+        c.execute("CREATE INDEX IF NOT EXISTS produtos_mush ON asas(g,tipo,ativa)")
 
 
 def loja(g):
@@ -258,25 +261,46 @@ async def descartar(a):
                     log.warning("Miniatura antiga mantida no Discord: %s", name)
 
 
-async def abrir_lista(i, editar=False):
+async def abrir_lista(i, editar=False, tipo="asa"):
     await i.response.defer(ephemeral=True, thinking=True)
     if editar:
         await sincronizar(i.client, i.guild_id)
-        await i.followup.send(**lista_admin(i.guild_id), ephemeral=True)
+        await i.followup.send(**lista_admin(i.guild_id, tipo=tipo), ephemeral=True)
     else:
-        await ampliado(i, i.guild_id, inicial=True)
+        await ampliado(i, i.guild_id, inicial=True, tipo=tipo)
 
 
 class Painel(discord.ui.View):
     def __init__(self, on=True):
         super().__init__(timeout=None)
-        self.abrir.disabled = not on
+        self.abrir.disabled = self.itens.disabled = not on
 
     @discord.ui.button(label="Catálogo / Comprar", emoji="🛒", custom_id="mush:abrir")
     async def abrir(self, i, b):
         if not loja(i.guild_id)["catalogo"]:
             return await aviso(i, "Catálogo desativado.")
         await abrir_lista(i)
+
+
+    @discord.ui.button(label="Itens do Mush", emoji="📦", custom_id="mush:itens")
+    async def itens(self, i, b):
+        await abrir_lista(i, tipo="item")
+
+
+async def atualizar_botoes(bot):
+    with db() as c:
+        paineis = c.execute("SELECT * FROM paineis").fetchall()
+    for painel in paineis:
+        try:
+            canal = bot.get_channel(painel["canal"]) or await bot.fetch_channel(painel["canal"])
+            msg = await canal.fetch_message(painel["msg"])
+            if msg.author.id != bot.user.id or canal.guild.id != painel["g"]:
+                continue
+            ids = {getattr(x, "custom_id", None) for row in msg.components for x in getattr(row, "children", [])}
+            if "mush:abrir" in ids and "mush:itens" not in ids:
+                await msg.edit(view=Painel(loja(painel["g"])["catalogo"]))
+        except Exception:
+            log.exception("Falha ao atualizar botões Mush em %s", painel["msg"])
 
 
 def vitrine(g, editar=False):
@@ -371,9 +395,9 @@ def chave_nome(nome):
     return " ".join(unicodedata.normalize("NFC", nome).casefold().split())
 
 
-def catalogo(g, editar=False):
+def catalogo(g, editar=False, tipo="asa"):
     with db() as c:
-        rows = c.execute("SELECT * FROM asas WHERE g=? AND (ativa OR ?) ORDER BY id", (g, editar)).fetchall()
+        rows = c.execute("SELECT * FROM asas WHERE g=? AND tipo=? AND (ativa OR ?) ORDER BY id", (g, tipo, editar)).fetchall()
     if editar:
         return rows
     # A foto enviada mais recentemente tem o maior ID de interação.
@@ -412,18 +436,18 @@ def nome_produto(a):
     return discord.utils.escape_markdown(discord.utils.escape_mentions(a["nome"]))
 
 
-async def ampliado(i, g, p=0, *, inicial=False):
+async def ampliado(i, g, p=0, *, inicial=False, tipo="asa"):
     if not inicial:
         await i.response.defer()
     cfg = loja(g)
-    rows = catalogo(g)
+    rows = catalogo(g, tipo=tipo)
     if not rows or not cfg["catalogo"]:
-        texto = "Catálogo fechado." if not cfg["catalogo"] else "Nenhuma asa disponível."
+        texto = "Catálogo fechado." if not cfg["catalogo"] else ("Nenhuma asa disponível." if tipo == "asa" else "Nenhum item disponível.")
         return await i.edit_original_response(attachments=[], view=mensagem_catalogo(texto))
 
     paginas = (len(rows) + 4) // 5
     p = max(0, min(p, paginas - 1))
-    titulo = f"## Escolha seu item\n-# Página {p+1}/{paginas}"
+    titulo = f"## {'Itens do Mush' if tipo == 'item' else 'Escolha sua asa'}\n-# Página {p+1}/{paginas}"
     if not cfg["pedidos"]:
         titulo += " · Pedidos pausados"
     view, corpo = caixa(titulo)
@@ -451,7 +475,7 @@ async def ampliado(i, g, p=0, *, inicial=False):
             corpo.add_item(discord.ui.TextDisplay(texto))
 
         async def selecionar(j, k=a["id"]):
-            await selecionar_asa(j, g, k, p)
+            await selecionar_asa(j, g, k, p, tipo)
 
         botoes = discord.ui.ActionRow()
         botao(botoes, "Selecionar", selecionar, 1)
@@ -459,10 +483,10 @@ async def ampliado(i, g, p=0, *, inicial=False):
         corpo.add_item(discord.ui.Separator())
 
     async def anterior(j):
-        await ampliado(j, g, p-1)
+        await ampliado(j, g, p-1, tipo=tipo)
 
     async def proxima(j):
-        await ampliado(j, g, p+1)
+        await ampliado(j, g, p+1, tipo=tipo)
 
     if paginas > 1:
         nav = discord.ui.ActionRow()
@@ -474,8 +498,8 @@ async def ampliado(i, g, p=0, *, inicial=False):
     await i.edit_original_response(attachments=anexos, view=view)
 
 
-async def selecionar_asa(i, g, k, p):
-    a = next((row for row in catalogo(g) if row["id"] == k), None)
+async def selecionar_asa(i, g, k, p, tipo="asa"):
+    a = next((row for row in catalogo(g, tipo=tipo) if row["id"] == k), None)
     cfg = loja(g)
     if not a or not cfg["catalogo"]:
         return await aviso(i, "Item indisponível. Abra o catálogo novamente.")
@@ -495,7 +519,7 @@ async def selecionar_asa(i, g, k, p):
         await j.response.edit_message(attachments=[], view=mensagem_catalogo("Compra cancelada."))
 
     async def voltar(j):
-        await ampliado(j, g, p)
+        await ampliado(j, g, p, tipo=tipo)
 
     botoes = discord.ui.ActionRow()
     botao(botoes, "Confirmar compra", sim, 3, not ok)
@@ -505,12 +529,29 @@ async def selecionar_asa(i, g, k, p):
     await i.response.edit_message(view=view, attachments=anexos)
 
 
-def lista_admin(g, p=0):
-    rows = catalogo(g, True)
-    ativos = {a["id"] for a in catalogo(g)}
+def retirar_de_venda(g, a):
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        atual = c.execute("SELECT * FROM asas WHERE g=? AND id=? AND rev=? AND ativa",
+                          (g, a["id"], a["rev"])).fetchone()
+        if not atual:
+            return False
+        # Não deixar uma cópia antiga reaparecer no lugar do produto retirado.
+        ids = [(x["id"],) for x in c.execute("SELECT id,nome FROM asas WHERE g=? AND tipo=? AND ativa",
+               (g, a["tipo"])) if chave_nome(x["nome"]) == chave_nome(a["nome"])]
+        c.executemany("UPDATE asas SET ativa=0, rev=rev+1 WHERE id=?", ids)
+        return True
+
+
+def lista_admin(g, p=0, tipo="asa", retirar=False):
+    if retirar:
+        rows = [a for t in ("asa","item") for a in catalogo(g, tipo=t)]
+    else:
+        rows = catalogo(g, True, tipo)
+    ativos = {a["id"] for a in catalogo(g, tipo=tipo)} if not retirar else {a["id"] for a in rows}
     if not rows:
         return dict(
-            content="Nenhuma asa cadastrada ou disponível.", embed=None, view=None
+            content="Nenhum produto encontrado.", embed=None, view=None
         )
     limite = 25
     p = max(0, min(p, (len(rows) - 1) // limite))
@@ -520,7 +561,7 @@ def lista_admin(g, p=0):
         placeholder="Escolha seu item",
         options=[
             discord.SelectOption(
-                label=a["nome"],
+                label=(("Asa · " if a["tipo"]=="asa" else "Item · ") if retirar else "") + a["nome"],
                 description=f"{preco(a)} · {estoque(a)}"
                 + (" · Oculta" if not a["ativa"] else " · Duplicada" if a["id"] not in ativos else ""),
                 value=str(a["id"]),
@@ -535,23 +576,34 @@ def lista_admin(g, p=0):
         a = item(g, int(sel.values[0]))
         if not a:
             return await aviso(i, "Item removido.")
+        if retirar:
+            v2 = discord.ui.View(timeout=120)
+            async def confirmar(j):
+                if not retirar_de_venda(g, a):
+                    return await aviso(j, "Produto alterado. Abra a lista novamente.")
+                await j.response.edit_message(content="Produto retirado de venda. O cadastro e o estoque foram mantidos.", view=None)
+            async def cancelar(j):
+                await j.response.edit_message(content="Nenhuma alteração feita.", view=None)
+            botao(v2, "Retirar de venda", confirmar, 4)
+            botao(v2, "Cancelar", cancelar)
+            return await i.response.edit_message(content=f"Retirar **{nome_produto(a)}** de venda?", view=v2)
         return await detalhes(i, a)
 
     sel.callback = escolher
     v.add_item(sel)
 
     async def anterior(i):
-        await i.response.edit_message(**lista_admin(g, p - 1))
+        await i.response.edit_message(**lista_admin(g, p - 1, tipo, retirar))
 
     async def proxima(i):
-        await i.response.edit_message(**lista_admin(g, p + 1))
+        await i.response.edit_message(**lista_admin(g, p + 1, tipo, retirar))
 
     if p:
         botao(v, "Anterior", anterior)
     if len(rows) > (p + 1) * limite:
         botao(v, "Próxima", proxima)
     return dict(
-        content="Gerenciar asas"
+        content=("Retirar de venda" if retirar else "Gerenciar itens" if tipo=="item" else "Gerenciar asas")
         + (f" · Página {p+1}/{(len(rows)+limite-1)//limite}" if len(rows)>limite else ""),
         embed=None,
         view=v,
@@ -563,6 +615,7 @@ class Equipe(discord.ui.View):
         super().__init__(timeout=None)
 
     async def interaction_check(self, i):
+        await i.response.defer()
         if await is_staff(i):
             return True
         await aviso(i, "Apenas a equipe pode encerrar pedidos.")
@@ -586,7 +639,11 @@ class Equipe(discord.ui.View):
 
 
 async def finalizar(i, cancelar):
-    await i.response.defer()
+    if not i.response.is_done():
+        await i.response.defer()
+    fila = i.client.get_cog("Tickets")
+    if fila is None or not hasattr(fila, "fechar_mush"):
+        return await aviso(i, "Fechamento indisponível. Confira se cogs/tickets.py foi atualizado e carregado.")
     try:
         mudou = await asyncio.to_thread(
             encerrar, i.channel_id, cancelar, staff_id=i.user.id
@@ -595,7 +652,8 @@ async def finalizar(i, cancelar):
         log.exception("Falha ao fechar pedido Mush %s", i.channel_id)
         return await aviso(i, "Não consegui registrar o fechamento. O estoque foi mantido. Tente novamente.")
     if not mudou:
-        return await aviso(i, "Pedido já encerrado.")
+        await fila.fechar_mush(i.channel_id)
+        return await aviso(i, "Pedido já processado. O estoque não foi alterado novamente.")
 
     texto = "Pedido cancelado. Unidade devolvida ao estoque." if cancelar else "Entrega confirmada."
     try:
@@ -606,6 +664,8 @@ async def finalizar(i, cancelar):
     except discord.HTTPException:
         # O processador pode ter excluído o canal antes da atualização visual.
         log.info("Fechamento já registrado para o canal %s", i.channel_id)
+    finally:
+        await fila.fechar_mush(i.channel_id)
 
 
 async def comprar(i, a):
@@ -633,11 +693,12 @@ async def comprar(i, a):
         return await fim(f"Você já tem um pedido aberto em <#{r[0]}>.")
     if not s["catalogo"] or not s["pedidos"]:
         return await fim("Pedidos pausados.")
+    prefixo = "itens" if a["tipo"] == "item" else "asas"
     ch = None
     try:
         perms = await montar_overwrites_ticket(i.guild, i.user, cfg)
         ch = await i.guild.create_text_channel(
-            name=f"asas-{i.user.id}",
+            name=f"{prefixo}-{i.user.id}",
             category=cat,
             overwrites=perms,
             topic=f"Mush {i.user.id}",
@@ -648,7 +709,7 @@ async def comprar(i, a):
                 "Pedido indisponível ou já aberto. Consulte o catálogo novamente."
             )
         await criar_ticket(
-            ch.id, i.user.id, "Asas Mush", 0, a["preco"] / 100, False, 0, False, "Mush"
+            ch.id, i.user.id, ("Itens do Mush" if prefixo=="itens" else "Asas Mush"), 0, a["preco"] / 100, False, 0, False, "Mush"
         )
         mentions, allow = montar_mencoes_abertura(i.guild, i.user, cfg)
         await ch.send(
@@ -701,9 +762,10 @@ async def ler_imagem(i, a):
 
 
 class Form(discord.ui.Modal):
-    def __init__(self, g, a=None, painel=False, link=False, origem=None):
+    def __init__(self, g, a=None, painel=False, link=False, origem=None, tipo="asa"):
+        self.tipo = a["tipo"] if a else tipo
         super().__init__(
-            title="Editar painel" if painel else "Editar asa" if a else "Adicionar asa"
+            title="Editar painel" if painel else ("Editar " if a else "Adicionar ") + self.tipo
         )
         self.origem = origem
         self.upload = not painel and not link
@@ -734,7 +796,7 @@ class Form(discord.ui.Modal):
             if self.upload and n == 2:
                 self.imagem = discord.ui.FileUpload(min_values=0 if a else 1, max_values=1, required=not a)
                 self.add_item(discord.ui.Label(
-                    text="Foto da asa",
+                    text="Foto do produto",
                     description="Deixe em branco para manter a foto atual." if a else "PNG, JPG, GIF ou WebP de até 8 MB.",
                     component=self.imagem))
                 continue
@@ -828,9 +890,9 @@ class Form(discord.ui.Modal):
             c.execute("BEGIN IMMEDIATE")
             if not self.a or chave_nome(nome) != chave_nome(self.a["nome"]):
                 if any(chave_nome(row[0]) == chave_nome(nome)
-                       for row in c.execute("SELECT nome FROM asas WHERE g=?", (g,))):
+                       for row in c.execute("SELECT nome FROM asas WHERE g=? AND tipo=?", (g,self.tipo))):
                     c.rollback()
-                    return await aviso(i, "Essa asa já existe. Use Asas e estoque → Editar foto / Estoque.")
+                    return await aviso(i, "Já existe um produto com esse nome neste catálogo. Edite o cadastro existente.")
             if self.a:
                 ok = c.execute(
                     "UPDATE asas SET nome=?,preco=?,foto=?,q=?,emoji=?,rev=rev+1 WHERE g=? AND id=? AND rev=?",
@@ -838,8 +900,8 @@ class Form(discord.ui.Modal):
                 ).rowcount
             else:
                 cursor = c.execute(
-                    "INSERT INTO asas(nome,preco,foto,q,emoji,g) VALUES(?,?,?,?,?,?)",
-                    dados,
+                    "INSERT INTO asas(nome,preco,foto,q,emoji,g,tipo) VALUES(?,?,?,?,?,?,?)",
+                    dados + (self.tipo,),
                 )
                 ok = cursor.rowcount
             if ok:
@@ -864,7 +926,7 @@ class Form(discord.ui.Modal):
         await aviso(
             i,
             (
-                f"Asa salva com {num} unidade(s) disponíveis."
+                f"Produto salvo com {num} unidade(s) disponíveis."
                 if ok
                 else "O estoque ou cadastro mudou. Abra a edição novamente."
             ),
@@ -879,12 +941,19 @@ async def detalhes(i, a):
     async def editar(j):
         atual = item(g, k)
         if not atual:
-            return await aviso(j, "Essa asa foi removida.")
+            return await aviso(j, "Produto removido.")
         await j.response.send_modal(Form(g, atual, origem=j))
 
     async def toggle(j):
-        with db() as c:
-            c.execute("UPDATE asas SET ativa=1-ativa,rev=rev+1 WHERE id=?", (k,))
+        atual = item(g,k)
+        if not atual or atual["ativa"] != a["ativa"]:
+            return await aviso(j, "Cadastro alterado. Reabra o produto.")
+        if atual["ativa"]:
+            if not retirar_de_venda(g, atual):
+                return await aviso(j, "Atualize a lista e tente novamente.")
+        else:
+            with db() as c:
+                c.execute("UPDATE asas SET ativa=1,rev=rev+1 WHERE id=? AND g=? AND ativa=0", (k,g))
         await detalhes(j, item(g, k))
 
     async def remover(j):
@@ -902,25 +971,25 @@ async def detalhes(i, a):
                 asyncio.create_task(descartar(a))
             await h.response.edit_message(attachments=[],
                 content=(
-                    "Asa removida." if ok else "Resolva as reservas antes de remover."
+                    "Produto removido." if ok else "Resolva as reservas antes de remover."
                 ),
                 view=None,
                 embed=None,
             )
 
         botao(w, "Confirmar exclusão", excluir, 4)
-        await j.response.edit_message(content="Remover esta asa?", view=w)
+        await j.response.edit_message(content="Excluir definitivamente este produto?", view=w)
 
     async def por_link(j):
         atual = item(g, k)
         if not atual:
-            return await aviso(j, "Essa asa foi removida.")
+            return await aviso(j, "Produto removido.")
         await j.response.send_modal(Form(g, atual, link=True, origem=j))
 
     botao(v, "Editar foto / Estoque", editar, 1)
     botao(v, "Usar link de foto", por_link)
-    botao(v, "Ocultar" if a["ativa"] else "Exibir", toggle)
-    botao(v, "Remover", remover, 4)
+    botao(v, "Retirar de venda" if a["ativa"] else "Recolocar à venda", toggle)
+    botao(v, "Excluir cadastro", remover, 4)
     await i.response.edit_message(content=None, embed=card(a, estoque(a)), view=v, **foto(a))
 
 
@@ -981,9 +1050,29 @@ def admin(g):
     async def novo_link(i):
         await i.response.send_modal(Form(g, link=True))
 
+    async def novo_item(i):
+        await i.response.send_modal(Form(g, tipo="item"))
+
+    async def item_link(i):
+        await i.response.send_modal(Form(g, tipo="item", link=True))
+
+    async def itens(i):
+        await abrir_lista(i, editar=True, tipo="item")
+
+    async def retirar(i):
+        await i.response.send_message(**lista_admin(g, retirar=True), ephemeral=True)
+
+    async def renovar(i):
+        await atualizar(i)
+
     botao(v, "Adicionar asa", novo, 3)
-    botao(v, "Adicionar por link", novo_link)
+    botao(v, "Asa por link", novo_link)
     botao(v, "Asas e estoque", gerenciar, 1)
+    botao(v, "Adicionar item", novo_item, 3)
+    botao(v, "Item por link", item_link)
+    botao(v, "Itens e estoque", itens, 1)
+    botao(v, "Retirar de venda", retirar, 4)
+    botao(v, "Atualizar painel", renovar)
     botao(v, "Editar painel e tickets", painel)
     for key, label in [
         ("catalogo", "Catálogo / Comprar"),
