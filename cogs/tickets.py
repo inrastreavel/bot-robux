@@ -29,6 +29,24 @@ class Tickets(commands.Cog):
         self._falhas_fechamento = {}
         self._em_andamento = {}
         self._arquivos = asyncio.Semaphore(4)
+        self._paineis_atualizados = False
+        self._avisados = set()
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        if not self._paineis_atualizados:
+            self._paineis_atualizados = True
+            from views.asas import atualizar_botoes
+            await atualizar_botoes(self.bot)
+
+    async def fechar_mush(self, canal_id):
+        ticket = await buscar_ticket(canal_id)
+        if not ticket or ticket[12] != "Mush" or ticket[15] is None:
+            return
+        if canal_id not in self._em_andamento:
+            self._falhas_fechamento.pop(canal_id, None)
+            self._em_andamento[canal_id] = asyncio.create_task(self._finalizar(canal_id, ticket[15]))
+
 
     def _lock_ticket(self, canal_id):
         lock = self._locks_fechamento.get(canal_id)
@@ -61,6 +79,7 @@ class Tickets(commands.Cog):
 
     async def _finalizar(self, canal_id, prazo):
         etapa = "consulta"
+        canal = ticket = None
         try:
             async with self._lock_ticket(canal_id):
                 ticket = await buscar_ticket(canal_id)
@@ -79,7 +98,7 @@ class Tickets(commands.Cog):
 
                 # Fecha o acesso do comprador mesmo quando o arquivo ainda está na fila.
                 cliente_id = int(ticket[1])
-                if canal.topic == str(cliente_id) or canal.topic == f"Mush {cliente_id}":
+                if canal.topic == str(cliente_id) or canal.topic == f"Mush {cliente_id}" or (ticket[12] == "Mush" and canal.topic != f"Encerrado {cliente_id}"):
                     try:
                         cliente = canal.guild.get_member(cliente_id)
                         if cliente is None:
@@ -92,7 +111,8 @@ class Tickets(commands.Cog):
                             perm.view_channel = False
                             perm.send_messages = False
                             await canal.set_permissions(cliente, overwrite=perm, reason="Prazo do ticket encerrado")
-                        await canal.edit(topic=f"Encerrado {cliente_id}", reason="Liberar novo atendimento")
+                        if ticket[12] != "Mush":
+                            await canal.edit(topic=f"Encerrado {cliente_id}", reason="Liberar novo atendimento")
                     except discord.HTTPException:
                         logger.exception("[TICKETS] Falha ao restringir acesso no canal %s", canal_id)
 
@@ -110,11 +130,29 @@ class Tickets(commands.Cog):
                         raise
                 etapa = "limpar banco"
                 await fechar_ticket(canal_id)
+                self._avisados.discard(canal_id)
                 self._falhas_fechamento.pop(canal_id, None)
                 logger.info("[TICKETS] Ticket %s encerrado", canal_id)
         except Exception as exc:
             self._falhas_fechamento[canal_id] = asyncio.get_running_loop().time() + 60
             logger.exception("[TICKETS] Canal %s, etapa %s. Nova tentativa em 60s.", canal_id, etapa)
+            if canal and ticket and ticket[12] == "Mush" and canal_id not in self._avisados:
+                motivo = "Confira as permissões do bot e o canal privado de históricos."
+                if isinstance(exc, AnexoIncompleto):
+                    motivo = "Um anexo não foi baixado por completo."
+                elif etapa == "excluir canal":
+                    motivo = "Histórico salvo. Confira a permissão Gerenciar canais."
+                elif isinstance(exc, RuntimeError) and str(exc).startswith(("Canal de transcripts", "Bot sem permissões")):
+                    motivo = str(exc)
+                try:
+                    await canal.send(
+                        f"Pedido encerrado. Falha ao {etapa}. {motivo} "
+                        "Vou tentar de novo em 60 segundos. Não repita a operação de estoque.",
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                    self._avisados.add(canal_id)
+                except discord.HTTPException:
+                    pass
         finally:
             self._em_andamento.pop(canal_id, None)
 
