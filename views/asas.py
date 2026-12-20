@@ -301,6 +301,14 @@ async def atualizar_botoes(bot):
             ids = {getattr(x, "custom_id", None) for row in msg.components for x in getattr(row, "children", [])}
             if "mush:abrir" in ids and "mush:itens" not in ids:
                 await msg.edit(view=Painel(loja(painel["g"])["catalogo"]))
+        except discord.NotFound as exc:
+            if exc.code == 10008:
+                with db() as c:
+                    c.execute("DELETE FROM paineis WHERE g=? AND canal=? AND msg=?",
+                              (painel["g"], painel["canal"], painel["msg"]))
+                log.info("Painel Mush removido do índice por mensagem inexistente: %s", painel["msg"])
+            else:
+                log.warning("Painel Mush %s indisponível, código %s", painel["msg"], exc.code)
         except Exception:
             log.exception("Falha ao atualizar botões Mush em %s", painel["msg"])
 
@@ -438,6 +446,65 @@ def nome_produto(a):
     return discord.utils.escape_markdown(discord.utils.escape_mentions(a["nome"]))
 
 
+# Os códigos identificam a ação e a oferta mesmo após reiniciar o bot.
+# O listener de Tickets trata estes botões, sem depender de callbacks temporários.
+def acao_mush(linha, i, label, acao, tipo, p, produto=None, estilo=2, desativado=False):
+    chave = f"mush2:{acao}:{i.user.id}:{tipo}:{p}"
+    if produto is not None:
+        chave += f":{produto['id']}:{versao_oferta(produto)}"
+    linha.add_item(discord.ui.Button(label=label, style=discord.ButtonStyle(estilo),
+                                     custom_id=chave, disabled=desativado))
+
+
+def versao_oferta(a):
+    import hashlib
+    dados = repr((a["nome"], a["preco"], a["foto"], a["tipo"]))
+    return hashlib.sha256(dados.encode()).hexdigest()[:16]
+
+
+_compras_em_andamento = set()
+
+
+async def tratar_catalogo(i, codigo):
+    match = re.fullmatch(
+        r"mush2:(ver|comprar|voltar|cancelar|pagina):(\d+):(asa|item):(\d+)(?::(\d+):([a-f0-9]{16}))?",
+        codigo,
+    )
+    if not match:
+        return
+    acao, usuario, tipo, pagina, produto, versao = match.groups()
+    if not i.guild_id or int(usuario) != i.user.id:
+        return await aviso(i, "Abra o catálogo no seu próprio perfil.")
+    await i.response.defer()
+    g, p = i.guild_id, int(pagina)
+    chave = (g, i.user.id)
+    if chave in _compras_em_andamento:
+        return await aviso(i, "Seu pedido já está sendo processado.")
+    try:
+        if acao == "cancelar":
+            return await i.edit_original_response(attachments=[], view=mensagem_catalogo("Compra cancelada."))
+        if acao in ("voltar", "pagina"):
+            return await ampliado(i, g, p, inicial=True, tipo=tipo)
+        if not produto:
+            return await aviso(i, "Reabra o catálogo para atualizar o pedido.")
+        k = int(produto)
+        if acao == "ver":
+            return await selecionar_asa(i, g, k, p, tipo)
+        _compras_em_andamento.add(chave)
+        try:
+            a = next((r for r in catalogo(g, tipo=tipo) if r["id"] == k), None)
+            if not a or not a["q"] or versao_oferta(a) != versao:
+                await ampliado(i, g, p, inicial=True, tipo=tipo)
+                return await aviso(i, "O produto mudou ou está esgotado. Confira o catálogo atualizado.")
+            await i.edit_original_response(attachments=[], view=mensagem_catalogo("Verificando seu pedido…"))
+            await comprar(i, a)
+        finally:
+            _compras_em_andamento.discard(chave)
+    except Exception:
+        log.exception("Erro no catálogo Mush, ação %s, servidor %s", acao, g)
+        await aviso(i, "Não consegui concluir. Confira se um ticket já foi aberto antes de tentar novamente.")
+
+
 async def ampliado(i, g, p=0, *, inicial=False, tipo="asa"):
     if not inicial:
         await i.response.defer()
@@ -476,26 +543,17 @@ async def ampliado(i, g, p=0, *, inicial=False, tipo="asa"):
         else:
             corpo.add_item(discord.ui.TextDisplay(texto))
 
-        async def selecionar(j, k=a["id"]):
-            await selecionar_asa(j, g, k, p, tipo)
-
         botoes = discord.ui.ActionRow()
-        botao(botoes, "Selecionar", selecionar, 1)
+        acao_mush(botoes, i, "Selecionar", "ver", tipo, p, a, 1)
         corpo.add_item(botoes)
         corpo.add_item(discord.ui.Separator())
-
-    async def anterior(j):
-        await ampliado(j, g, p-1, tipo=tipo)
-
-    async def proxima(j):
-        await ampliado(j, g, p+1, tipo=tipo)
 
     if paginas > 1:
         nav = discord.ui.ActionRow()
         if p:
-            botao(nav, "Anterior", anterior)
+            acao_mush(nav, i, "Anterior", "pagina", tipo, p-1)
         if p+1 < paginas:
-            botao(nav, "Próxima", proxima)
+            acao_mush(nav, i, "Próxima", "pagina", tipo, p+1)
         corpo.add_item(nav)
     await i.edit_original_response(attachments=anexos, view=view)
 
@@ -514,21 +572,12 @@ async def selecionar_asa(i, g, k, p, tipo="asa"):
     if anexos or (a["foto"] or "").startswith("https://"):
         corpo.add_item(discord.ui.MediaGallery(discord.MediaGalleryItem(a["foto"])))
 
-    async def sim(j):
-        await comprar(j, a)
-
-    async def nao(j):
-        await j.response.edit_message(attachments=[], view=mensagem_catalogo("Compra cancelada."))
-
-    async def voltar(j):
-        await ampliado(j, g, p, tipo=tipo)
-
     botoes = discord.ui.ActionRow()
-    botao(botoes, "Confirmar compra", sim, 3, not ok)
-    botao(botoes, "Cancelar", nao, 4)
-    botao(botoes, "Voltar", voltar)
+    acao_mush(botoes, i, "Confirmar compra", "comprar", tipo, p, a, 3, not ok)
+    acao_mush(botoes, i, "Cancelar", "cancelar", tipo, p, estilo=4)
+    acao_mush(botoes, i, "Voltar", "voltar", tipo, p)
     corpo.add_item(botoes)
-    await i.response.edit_message(view=view, attachments=anexos)
+    await i.edit_original_response(view=view, attachments=anexos)
 
 
 def retirar_de_venda(g, a):
@@ -801,7 +850,8 @@ async def finalizar(i, cancelar):
 
 
 async def comprar(i, a):
-    await i.response.defer()
+    if not i.response.is_done():
+        await i.response.defer()
     g = i.guild_id
     cfg = dict(await obter_configuracoes())
     s = loja(g)
