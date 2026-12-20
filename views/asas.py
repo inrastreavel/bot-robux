@@ -251,7 +251,7 @@ async def abrir_lista(i, editar=False):
     await i.response.defer(ephemeral=True, thinking=True)
     if editar:
         await sincronizar(i.client, i.guild_id)
-        await i.followup.send(**lista(i.guild_id, editar=True), ephemeral=True)
+        await i.followup.send(**lista_admin(i.guild_id), ephemeral=True)
     else:
         await ampliado(i, i.guild_id, inicial=True)
 
@@ -383,7 +383,22 @@ def miniatura_catalogo(chave, arquivo):
         row = c.execute("SELECT dados FROM mush_fotos JOIN asas ON asas.id=asa WHERE asa=? AND foto=?",
                         (chave, arquivo)).fetchone()
     if row:
-        return reduzir(row[0], lado=104)
+        return reduzir(row[0])
+
+
+def caixa(texto, timeout=300):
+    view = discord.ui.LayoutView(timeout=timeout)
+    corpo = discord.ui.Container(discord.ui.TextDisplay(texto), accent_color=0xBA85EB)
+    view.add_item(corpo)
+    return view, corpo
+
+
+def mensagem_catalogo(texto):
+    return caixa(texto)[0]
+
+
+def nome_produto(a):
+    return discord.utils.escape_markdown(discord.utils.escape_mentions(a["nome"]))
 
 
 async def ampliado(i, g, p=0, *, inicial=False):
@@ -393,109 +408,95 @@ async def ampliado(i, g, p=0, *, inicial=False):
     rows = catalogo(g)
     if not rows or not cfg["catalogo"]:
         texto = "Catálogo fechado." if not cfg["catalogo"] else "Nenhuma asa disponível."
-        return await i.edit_original_response(content=texto, attachments=[], embeds=[], view=None)
-    p = max(0, min(p, (len(rows)-1)//5))
-    v = discord.ui.View(timeout=300)
-    embeds, anexos = [], []
-    pagina = rows[p*5:p*5+5]
-    if any(nome_icone(a) and nome_icone(a) not in _icones for a in pagina):
-        await sincronizar(i.client, g)
-    for a in pagina:
-        e = discord.Embed(title=a["nome"], description=f"{preco(a)} · {estoque(a)}", color=0xBA85EB)
+        return await i.edit_original_response(attachments=[], view=mensagem_catalogo(texto))
+
+    paginas = (len(rows) + 4) // 5
+    p = max(0, min(p, paginas - 1))
+    titulo = f"## Escolha seu item\n-# Página {p+1}/{paginas}"
+    if not cfg["pedidos"]:
+        titulo += " · Pedidos pausados"
+    view, corpo = caixa(titulo)
+    anexos = []
+    for a in rows[p*5:p*5+5]:
+        url = None
         if nome_icone(a):
             try:
                 png = await asyncio.to_thread(miniatura_catalogo, a["id"], a["foto"])
                 if png:
                     nome = f"icone_{a['id']}_{i.id}.png"
                     anexos.append(discord.File(io.BytesIO(png), filename=nome))
-                    e.set_thumbnail(url="attachment://" + nome)
+                    url = "attachment://" + nome
             except Exception:
-                log.exception("Não foi possível exibir a asa %s", a["id"])
+                log.exception("Miniatura indisponível para a asa %s", a["id"])
         elif (a["foto"] or "").startswith("https://"):
-            e.set_thumbnail(url=a["foto"])
-        embeds.append(e)
+            url = a["foto"]
 
-    seletor = discord.ui.Select(
-        placeholder="Escolha seu item",
-        row=0,
-        options=[
-            discord.SelectOption(
-                label=a["nome"], value=str(a["id"]),
-                description=f"{preco(a)} · {estoque(a)}",
-                emoji=_icones.get(nome_icone(a)) or a["emoji"] or "🪽",
-            )
-            for a in pagina
-        ],
-    )
+        texto = f"### {nome_produto(a)}\n{preco(a)} · {estoque(a)}"
+        if url:
+            corpo.add_item(discord.ui.Section(
+                texto, accessory=discord.ui.Thumbnail(url, description=a["nome"])
+            ))
+        else:
+            corpo.add_item(discord.ui.TextDisplay(texto))
 
-    async def selecionar(j):
-        await selecionar_asa(j, g, int(seletor.values[0]), p, True)
+        async def selecionar(j, k=a["id"]):
+            await selecionar_asa(j, g, k, p)
 
-    seletor.callback = selecionar
-    v.add_item(seletor)
+        botoes = discord.ui.ActionRow()
+        botao(botoes, "Selecionar", selecionar, 1)
+        corpo.add_item(botoes)
+        corpo.add_item(discord.ui.Separator())
 
     async def anterior(j):
         await ampliado(j, g, p-1)
+
     async def proxima(j):
         await ampliado(j, g, p+1)
-    def navegar(label, callback):
-        button = discord.ui.Button(label=label, style=discord.ButtonStyle.secondary, row=1)
-        button.callback = callback
-        v.add_item(button)
 
-    if p:
-        navegar("Anterior", anterior)
-    if (p+1)*5 < len(rows):
-        navegar("Próxima", proxima)
-    titulo = "Escolha sua asa" if cfg["pedidos"] else "Apenas consulta · Pedidos pausados"
-    if len(rows) > 5:
-        titulo += f" · Página {p+1}/{(len(rows)+4)//5}"
-    await i.edit_original_response(content=titulo, attachments=anexos, embeds=embeds, view=v)
+    if paginas > 1:
+        nav = discord.ui.ActionRow()
+        if p:
+            botao(nav, "Anterior", anterior)
+        if p+1 < paginas:
+            botao(nav, "Próxima", proxima)
+        corpo.add_item(nav)
+    await i.edit_original_response(attachments=anexos, view=view)
 
 
-async def selecionar_asa(i, g, k, p, grande=False):
-    a = item(g, k)
-    if not a or not any(x["id"] == k for x in catalogo(g)):
-        return await aviso(i, "Item indisponível. Abra o catálogo novamente.")
+async def selecionar_asa(i, g, k, p):
+    a = next((row for row in catalogo(g) if row["id"] == k), None)
     cfg = loja(g)
-    if not cfg["catalogo"] or not a["ativa"]:
-        return await aviso(i, "Item indisponível.")
+    if not a or not cfg["catalogo"]:
+        return await aviso(i, "Item indisponível. Abra o catálogo novamente.")
     ok = bool(cfg["pedidos"] and a["q"])
-    w = discord.ui.View(timeout=180)
+    pergunta = "Confirmar compra?" if ok else "Compra indisponível"
+    view, corpo = caixa(
+        f"## {nome_produto(a)}\n**{preco(a)}** · 1 unidade\n{estoque(a)} · {pergunta}", 180
+    )
+    anexos = foto(a).get("attachments", [])
+    if anexos or (a["foto"] or "").startswith("https://"):
+        corpo.add_item(discord.ui.MediaGallery(discord.MediaGalleryItem(a["foto"])))
 
     async def sim(j):
         await comprar(j, a)
 
     async def nao(j):
-        await j.response.edit_message(
-            content="Compra cancelada.", attachments=[], embed=None, view=None
-        )
+        await j.response.edit_message(attachments=[], view=mensagem_catalogo("Compra cancelada."))
 
     async def voltar(j):
-        if grande:
-            return await ampliado(j, g, p)
-        await j.response.edit_message(attachments=[], **lista(g, p))
+        await ampliado(j, g, p)
 
-    botao(w, "Confirmar compra", sim, 3, not ok)
-    botao(w, "Cancelar", nao, 4)
-    botao(w, "Voltar", voltar)
-    await i.response.edit_message(
-        content=None,
-        embed=card(
-            a,
-            estoque(a)
-            + (" · Confirmar compra?" if ok else " · Compra indisponível"),
-        ),
-        view=w, **foto(a),
-    )
+    botoes = discord.ui.ActionRow()
+    botao(botoes, "Confirmar compra", sim, 3, not ok)
+    botao(botoes, "Cancelar", nao, 4)
+    botao(botoes, "Voltar", voltar)
+    corpo.add_item(botoes)
+    await i.response.edit_message(view=view, attachments=anexos)
 
 
-def lista(g, p=0, editar=False):
-    s = loja(g)
-    if not editar and not s["catalogo"]:
-        return dict(content="Catálogo fechado.", embed=None, view=None)
-    rows = catalogo(g, editar)
-    ativos = {a["id"] for a in catalogo(g)} if editar else set()
+def lista_admin(g, p=0):
+    rows = catalogo(g, True)
+    ativos = {a["id"] for a in catalogo(g)}
     if not rows:
         return dict(
             content="Nenhuma asa cadastrada ou disponível.", embed=None, view=None
@@ -510,7 +511,7 @@ def lista(g, p=0, editar=False):
             discord.SelectOption(
                 label=a["nome"],
                 description=f"{preco(a)} · {estoque(a)}"
-                + (" · Oculta" if not a["ativa"] else " · Duplicada" if editar and a["id"] not in ativos else ""),
+                + (" · Oculta" if not a["ativa"] else " · Duplicada" if a["id"] not in ativos else ""),
                 value=str(a["id"]),
                 emoji=(_icones.get(nome_icone(a))
                        or a["emoji"] or "🪽"),
@@ -523,37 +524,23 @@ def lista(g, p=0, editar=False):
         a = item(g, int(sel.values[0]))
         if not a:
             return await aviso(i, "Item removido.")
-        if editar:
-            return await detalhes(i, a)
-        await selecionar_asa(i, g, a["id"], p)
+        return await detalhes(i, a)
 
     sel.callback = escolher
     v.add_item(sel)
-    if not editar:
-        async def ampliar(i):
-            await ampliado(i, g, p*5)
-        botao(v, "Ver maiores", ampliar)
 
     async def anterior(i):
-        await i.response.edit_message(**lista(g, p - 1, editar))
+        await i.response.edit_message(**lista_admin(g, p - 1))
 
     async def proxima(i):
-        await i.response.edit_message(**lista(g, p + 1, editar))
+        await i.response.edit_message(**lista_admin(g, p + 1))
 
     if p:
         botao(v, "Anterior", anterior)
     if len(rows) > (p + 1) * limite:
         botao(v, "Próxima", proxima)
     return dict(
-        content=(
-            "Gerenciar asas"
-            if editar
-            else (
-                "Escolha sua asa"
-                if s["pedidos"]
-                else "Apenas consulta · Pedidos pausados"
-            )
-        )
+        content="Gerenciar asas"
         + (f" · Página {p+1}/{(len(rows)+limite-1)//limite}" if len(rows)>limite else ""),
         embed=None,
         view=v,
@@ -615,7 +602,7 @@ async def comprar(i, a):
     )
 
     async def fim(t):
-        await i.edit_original_response(content=t, attachments=[], embed=None, view=None)
+        await i.edit_original_response(attachments=[], view=mensagem_catalogo(t))
 
     if not isinstance(cat, discord.CategoryChannel):
         return await fim("A equipe precisa configurar a categoria dos tickets.")
