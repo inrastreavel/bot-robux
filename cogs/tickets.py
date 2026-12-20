@@ -568,6 +568,15 @@ class Tickets(commands.Cog):
         )
 
     @commands.Cog.listener()
+    async def on_interaction(self, interaction: discord.Interaction):
+        if interaction.type != discord.InteractionType.component or not interaction.data:
+            return
+        codigo = interaction.data.get("custom_id", "")
+        if codigo.startswith("mush2:"):
+            from views.asas import tratar_catalogo
+            await tratar_catalogo(interaction, codigo)
+
+    @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
         """Notifica os dois responsáveis quando o cliente envia comprovante no ticket de compra."""
         if message.author.bot or message.guild is None or not message.attachments:
