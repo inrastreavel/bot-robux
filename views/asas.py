@@ -164,7 +164,7 @@ def desenho(im):
     return im
 
 
-def reduzir(dados):
+def reduzir(dados, lado=128):
     from PIL import Image, ImageOps
     with Image.open(io.BytesIO(dados)) as im:
         if im.width * im.height > 20000000:
@@ -175,7 +175,7 @@ def reduzir(dados):
         if not box:
             raise ValueError("Imagem transparente")
         img = img.crop(box)
-        img = ImageOps.contain(img, (128, 128), Image.Resampling.LANCZOS)
+        img = ImageOps.contain(img, (lado, lado), Image.Resampling.LANCZOS)
         base = Image.new("RGBA", (128, 128))
         base.alpha_composite(img, ((128-img.width)//2, (128-img.height)//2))
         out = io.BytesIO()
@@ -383,7 +383,7 @@ def miniatura_catalogo(chave, arquivo):
         row = c.execute("SELECT dados FROM mush_fotos JOIN asas ON asas.id=asa WHERE asa=? AND foto=?",
                         (chave, arquivo)).fetchone()
     if row:
-        return reduzir(row[0])
+        return reduzir(row[0], lado=104)
 
 
 async def ampliado(i, g, p=0, *, inicial=False):
@@ -397,8 +397,11 @@ async def ampliado(i, g, p=0, *, inicial=False):
     p = max(0, min(p, (len(rows)-1)//5))
     v = discord.ui.View(timeout=300)
     embeds, anexos = [], []
-    for n, a in enumerate(rows[p*5:p*5+5], 1):
-        e = discord.Embed(title=f"{n}. {a['nome']}", description=f"{preco(a)} · {estoque(a)}", color=0xBA85EB)
+    pagina = rows[p*5:p*5+5]
+    if any(nome_icone(a) and nome_icone(a) not in _icones for a in pagina):
+        await sincronizar(i.client, g)
+    for a in pagina:
+        e = discord.Embed(title=a["nome"], description=f"{preco(a)} · {estoque(a)}", color=0xBA85EB)
         if nome_icone(a):
             try:
                 png = await asyncio.to_thread(miniatura_catalogo, a["id"], a["foto"])
@@ -411,9 +414,26 @@ async def ampliado(i, g, p=0, *, inicial=False):
         elif (a["foto"] or "").startswith("https://"):
             e.set_thumbnail(url=a["foto"])
         embeds.append(e)
-        async def selecionar(j, k=a["id"]):
-            await selecionar_asa(j, g, k, p, True)
-        botao(v, str(n), selecionar, 1)
+
+    seletor = discord.ui.Select(
+        placeholder="Escolha seu item",
+        row=0,
+        options=[
+            discord.SelectOption(
+                label=a["nome"], value=str(a["id"]),
+                description=f"{preco(a)} · {estoque(a)}",
+                emoji=_icones.get(nome_icone(a)) or a["emoji"] or "🪽",
+            )
+            for a in pagina
+        ],
+    )
+
+    async def selecionar(j):
+        await selecionar_asa(j, g, int(seletor.values[0]), p, True)
+
+    seletor.callback = selecionar
+    v.add_item(seletor)
+
     async def anterior(j):
         await ampliado(j, g, p-1)
     async def proxima(j):
@@ -427,7 +447,7 @@ async def ampliado(i, g, p=0, *, inicial=False):
         navegar("Anterior", anterior)
     if (p+1)*5 < len(rows):
         navegar("Próxima", proxima)
-    titulo = "Escolha sua asa pelo número" if cfg["pedidos"] else "Apenas consulta · Pedidos pausados"
+    titulo = "Escolha sua asa" if cfg["pedidos"] else "Apenas consulta · Pedidos pausados"
     if len(rows) > 5:
         titulo += f" · Página {p+1}/{(len(rows)+4)//5}"
     await i.edit_original_response(content=titulo, attachments=anexos, embeds=embeds, view=v)
