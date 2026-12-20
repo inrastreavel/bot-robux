@@ -56,9 +56,13 @@ class Tickets(commands.Cog):
         return lock
 
     async def cog_load(self):
+        from views.asas import LiberarMush
+        self.liberacao_mush = LiberarMush()
+        self.bot.add_view(self.liberacao_mush)
         self.processar_fechamentos.start()
 
     def cog_unload(self):
+        self.liberacao_mush.stop()
         self.processar_fechamentos.cancel()
         for tarefa in list(self._em_andamento.values()):
             tarefa.cancel()
@@ -593,7 +597,13 @@ class Tickets(commands.Cog):
                 f"Arquivo(s): `{nomes[:500]}`\n"
                 f"{mencoes}"
             ).strip()
-            await message.channel.send(content=texto, allowed_mentions=allowed_mentions)
+            extra = {}
+            if metodo == "Mush":
+                from views.asas import LiberarMush, registrar_comprovante
+                if registrar_comprovante(message.guild.id, message.channel.id, cliente_id, message.id):
+                    texto += "\n-# Moderação: confira o pagamento antes de liberar o link."
+                    extra["view"] = LiberarMush()
+            await message.channel.send(content=texto, allowed_mentions=allowed_mentions, **extra)
         except Exception:
             logger.exception("[TICKETS] Erro ao processar possível comprovante enviado no ticket.")
 
