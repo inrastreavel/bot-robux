@@ -3,7 +3,7 @@ import sqlite3, re, discord, logging
 from contextlib import contextmanager
 from database.database import DATABASE
 from database.configuracoes import obter_configuracoes
-from database.tickets import criar_ticket, registrar_fechamento
+from database.tickets import criar_ticket
 from utils.permissions import is_staff
 from utils.ticket_support import (
     montar_overwrites_ticket,
@@ -67,7 +67,7 @@ def reservar(g, u, ch, a):
         return True
 
 
-def encerrar(ch, cancelar):
+def encerrar(ch, cancelar, *, staff_id=None):
     with db() as c:
         if not c.execute(
             "UPDATE reservas SET estado=? WHERE canal=? AND estado='aberto'",
@@ -79,6 +79,17 @@ def encerrar(ch, cancelar):
                 "UPDATE asas SET q=q+1,rev=rev+1 WHERE id=(SELECT asa FROM reservas WHERE canal=?)",
                 (ch,),
             )
+        if staff_id is not None:
+            # A reserva, o estoque e a fila de fechamento são uma só transação.
+            agendado = c.execute(
+                """UPDATE tickets SET fechado_por=?, status='Fechado',
+                   fechar_em=CAST(strftime('%s','now') AS INTEGER)
+                   WHERE canal_id=? AND metodo_compra='Mush'
+                   AND user_id=(SELECT cliente FROM reservas WHERE canal=?)""",
+                (staff_id, ch, ch),
+            ).rowcount
+            if agendado != 1:
+                raise sqlite3.IntegrityError("Ticket Mush não localizado para a reserva")
         return True
 
 
@@ -575,19 +586,26 @@ class Equipe(discord.ui.View):
 
 
 async def finalizar(i, cancelar):
-    if not encerrar(i.channel_id, cancelar):
-        return await aviso(i, "Pedido já encerrado.")
-    await i.response.edit_message(
-        content=(
-            "Pedido cancelado. Unidade devolvida." if cancelar else "Entrega concluída."
-        ),
-        view=None,
-    )
-    await registrar_fechamento(i.channel_id, i.user.id)
+    await i.response.defer()
     try:
-        await i.channel.edit(name="fechado-" + i.channel.name[:90])
+        mudou = await asyncio.to_thread(
+            encerrar, i.channel_id, cancelar, staff_id=i.user.id
+        )
+    except sqlite3.Error:
+        log.exception("Falha ao fechar pedido Mush %s", i.channel_id)
+        return await aviso(i, "Não consegui registrar o fechamento. O estoque foi mantido. Tente novamente.")
+    if not mudou:
+        return await aviso(i, "Pedido já encerrado.")
+
+    texto = "Pedido cancelado. Unidade devolvida ao estoque." if cancelar else "Entrega confirmada."
+    try:
+        await i.edit_original_response(
+            content=texto + " O canal será excluído assim que o histórico for salvo.",
+            view=None,
+        )
     except discord.HTTPException:
-        pass
+        # O processador pode ter excluído o canal antes da atualização visual.
+        log.info("Fechamento já registrado para o canal %s", i.channel_id)
 
 
 async def comprar(i, a):
