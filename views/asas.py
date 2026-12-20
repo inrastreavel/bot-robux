@@ -29,6 +29,8 @@ def db():
 def init():
     with db() as c:
         c.executescript("""
+ CREATE TABLE IF NOT EXISTS mush_servidores(g INTEGER PRIMARY KEY, url TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS mush_liberacoes(canal INTEGER PRIMARY KEY, comprovante INTEGER NOT NULL, envio INTEGER, moderador INTEGER);
  CREATE TABLE IF NOT EXISTS mush_fotos(asa INTEGER PRIMARY KEY, dados BLOB NOT NULL);
  CREATE TABLE IF NOT EXISTS mush_banner(g INTEGER PRIMARY KEY, ext TEXT, dados BLOB);
  CREATE TABLE IF NOT EXISTS loja(g INTEGER PRIMARY KEY,catalogo INTEGER DEFAULT 1,pedidos INTEGER DEFAULT 1,titulo TEXT DEFAULT '🪽 Asas Mush',texto TEXT DEFAULT 'Confira os preços e escolha sua asa no catálogo.',banner TEXT DEFAULT '',categoria INTEGER DEFAULT 0,cargos TEXT DEFAULT '');
@@ -610,6 +612,136 @@ def lista_admin(g, p=0, tipo="asa", retirar=False):
     )
 
 
+LINK_MUSH = "https://www.roblox.com/share?code=71004fc467a4124698c6428fbc6a2307&type=Server"
+
+
+def link_mush(g):
+    with db() as c:
+        row = c.execute("SELECT url FROM mush_servidores WHERE g=?", (g,)).fetchone()
+    return row[0] if row else LINK_MUSH
+
+
+def validar_servidor(texto):
+    from urllib.parse import urlsplit, parse_qs
+    texto = texto.strip().strip("<>")
+    if not re.fullmatch(r"[A-Za-z0-9:/?&=._%-]+", texto):
+        return False
+    try:
+        url = urlsplit(texto)
+        params = parse_qs(url.query, strict_parsing=True, keep_blank_values=True)
+    except ValueError:
+        return False
+    if url.scheme != "https" or url.netloc.lower() not in ("www.roblox.com", "roblox.com"):
+        return False
+    if url.path.rstrip("/") == "/share":
+        if params.get("type") != ["Server"]:
+            return False
+        codes = params.get("code", [])
+    elif re.fullmatch(r"/(?:[a-z]{2}/)?games/[0-9]+(?:/[^?]*)?", url.path):
+        codes = params.get("privateServerLinkCode", [])
+    else:
+        return False
+    return len(codes) == 1 and bool(re.fullmatch(r"[A-Za-z0-9_-]+", codes[0]))
+
+
+class ServidorMush(discord.ui.Modal, title="Servidor privado do Mush"):
+    def __init__(self, g):
+        super().__init__(timeout=300)
+        self.g = g
+        self.url = discord.ui.TextInput(label="Link do servidor privado do Roblox",
+            style=discord.TextStyle.paragraph, default=link_mush(g), max_length=512)
+        self.add_item(self.url)
+
+    async def on_submit(self, i):
+        from cogs.configbot import somente_admin
+        if i.guild_id != self.g or not somente_admin(i):
+            return await aviso(i, "Apenas administradores podem alterar o link.")
+        url = self.url.value.strip().strip("<>")
+        if not validar_servidor(url):
+            return await aviso(i, "Envie um link HTTPS de servidor privado do Roblox. O link anterior foi mantido.")
+        with db() as c:
+            c.execute("INSERT OR REPLACE INTO mush_servidores(g,url) VALUES(?,?)", (self.g, url))
+        await aviso(i, "Link atualizado para as próximas liberações de asas e itens.")
+
+
+def registrar_comprovante(g, canal, cliente, mensagem):
+    with db() as c:
+        cur = c.execute("""
+            INSERT INTO mush_liberacoes(canal,comprovante)
+            SELECT r.canal, ? FROM reservas r JOIN tickets t ON t.canal_id=r.canal
+            WHERE r.canal=? AND r.g=? AND r.cliente=? AND r.estado='aberto'
+              AND t.user_id=r.cliente AND t.metodo_compra='Mush' AND t.fechar_em IS NULL
+              AND lower(t.status)!='fechado'
+            ON CONFLICT(canal) DO UPDATE SET comprovante=excluded.comprovante
+            WHERE mush_liberacoes.envio IS NULL
+        """, (mensagem, canal, g, cliente))
+        return cur.rowcount == 1
+
+
+_travas_entrega = {}
+
+
+class LiberarMush(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Liberar recebimento", emoji="🎮", style=discord.ButtonStyle.primary,
+                       custom_id="mush:liberar_recebimento")
+    async def liberar(self, i, botao):
+        from config import CANAL_AVALIACOES
+        await i.response.defer(ephemeral=True, thinking=True)
+        if not await is_staff(i):
+            return await aviso(i, "Apenas a moderação pode liberar o recebimento.")
+        canal = i.channel_id
+        if canal in _travas_entrega:
+            return await aviso(i, "Já existe uma liberação em andamento.")
+        _travas_entrega[canal] = True
+        try:
+            with db() as c:
+                pedido = c.execute("""
+                    SELECT r.cliente, l.envio FROM reservas r
+                    JOIN tickets t ON t.canal_id=r.canal
+                    JOIN mush_liberacoes l ON l.canal=r.canal
+                    WHERE r.g=? AND r.canal=? AND r.estado='aberto'
+                    AND t.user_id=r.cliente AND t.metodo_compra='Mush'
+                    AND t.fechar_em IS NULL AND lower(t.status)!='fechado'
+                """, (i.guild_id, canal)).fetchone()
+            if not pedido:
+                return await aviso(i, "Pedido fechado ou sem comprovante registrado.")
+            cliente = pedido["cliente"]
+            if cliente == i.user.id:
+                return await aviso(i, "Outro moderador precisa liberar seu pedido.")
+            if pedido["envio"] is not None:
+                return await aviso(i, "O link já foi enviado neste ticket.")
+            url = link_mush(i.guild_id)
+            if not validar_servidor(url):
+                return await aviso(i, "Confira o link em /configbot → Asas Mush → Link do Mush.")
+            aval = i.guild.get_channel(CANAL_AVALIACOES)
+            onde = f"em {aval.mention}" if aval else "no canal de avaliações"
+            texto = (
+                f"🎮 <@{cliente}>, já pode entrar no servidor privado do Mush para receber sua compra!\n"
+                f"**[Entrar no servidor do Mush]({url})**\n\n"
+                f"Depois de receber seu pedido, se puder, tire um print da entrega e envie {onde}. "
+                "A gente agradece! 💜"
+            )
+            try:
+                enviada = await i.channel.send(texto, suppress_embeds=True,
+                    allowed_mentions=discord.AllowedMentions(everyone=False, roles=False,
+                        users=[discord.Object(id=cliente)], replied_user=False))
+            except discord.HTTPException:
+                return await aviso(i, "Não consegui enviar o link. Confira as permissões e tente novamente.")
+            with db() as c:
+                c.execute("UPDATE mush_liberacoes SET envio=?,moderador=? WHERE canal=?",
+                          (enviada.id, i.user.id, canal))
+            try:
+                await i.message.edit(view=None)
+            except discord.HTTPException:
+                log.warning("Não consegui retirar o botão no ticket %s", canal)
+            await aviso(i, "Cliente marcado e link enviado. Confirme a entrega depois que ele receber o produto.")
+        finally:
+            _travas_entrega.pop(canal, None)
+
+
 class Equipe(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
@@ -1148,7 +1280,14 @@ def admin(g):
     botao(v, "Itens e estoque", itens, 1)
     botao(v, "Retirar de venda", retirar, 4)
     botao(v, "Atualizar painel", renovar)
+    async def configurar_link(i):
+        from cogs.configbot import somente_admin
+        if not somente_admin(i):
+            return await aviso(i, "Acesso restrito.")
+        await i.response.send_modal(ServidorMush(g))
+
     botao(v, "Editar painel e tickets", painel)
+    botao(v, "Link do Mush", configurar_link, 1)
     for key, label in [
         ("catalogo", "Catálogo / Comprar"),
         ("pedidos", "Abrir tickets"),
