@@ -368,10 +368,6 @@ class Painel(discord.ui.View):
     async def itens(self, i, b):
         await abrir_lista(i, tipo="item")
 
-    @discord.ui.button(label="Carrinho", emoji="🛒", custom_id="mush:carrinho")
-    async def carrinho(self,i,b):
-        await i.response.defer(ephemeral=True,thinking=True)
-        await mostrar_carrinho(i)
 
 
 async def atualizar_botoes(bot):
@@ -384,7 +380,7 @@ async def atualizar_botoes(bot):
             if msg.author.id != bot.user.id or canal.guild.id != painel["g"]:
                 continue
             ids = {getattr(x, "custom_id", None) for row in msg.components for x in getattr(row, "children", [])}
-            if "mush:abrir" in ids and "mush:carrinho" not in ids:
+            if "mush:abrir" in ids and ("mush:carrinho" in ids or "mush:itens" not in ids):
                 await msg.edit(view=Painel(loja(painel["g"])["catalogo"]))
         except discord.NotFound as exc:
             if exc.code == 10008:
