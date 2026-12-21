@@ -31,6 +31,8 @@ def db():
 def init():
     with db() as c:
         c.executescript("""
+ CREATE TABLE IF NOT EXISTS mush_carrinho(g INTEGER,u INTEGER,asa INTEGER,q INTEGER NOT NULL,PRIMARY KEY(g,u,asa));
+ CREATE TABLE IF NOT EXISTS mush_linhas(canal INTEGER,asa INTEGER,nome TEXT,preco INTEGER,q INTEGER,PRIMARY KEY(canal,asa));
  CREATE TABLE IF NOT EXISTS mush_servidores(g INTEGER PRIMARY KEY, url TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS mush_liberacoes(canal INTEGER PRIMARY KEY, comprovante INTEGER NOT NULL, envio INTEGER, moderador INTEGER);
  CREATE TABLE IF NOT EXISTS mush_fotos(asa INTEGER PRIMARY KEY, dados BLOB NOT NULL);
@@ -86,6 +88,63 @@ def reservar(g, u, ch, a, *, registrar=False):
         return True
 
 
+def linhas_carrinho(g,u):
+    with db() as c:
+        return [dict(r) for r in c.execute("SELECT a.*, m.q AS quantidade FROM mush_carrinho m JOIN asas a ON a.id=m.asa AND a.g=m.g WHERE m.g=? AND m.u=? ORDER BY a.id", (g,u))]
+
+
+def mudar_carrinho(g,u,k,delta):
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        a=c.execute("SELECT * FROM asas WHERE g=? AND id=?",(g,k)).fetchone()
+        r=c.execute("SELECT q FROM mush_carrinho WHERE g=? AND u=? AND asa=?",(g,u,k)).fetchone()
+        q=(r[0] if r else 0)+delta
+        if q<=0:
+            c.execute("DELETE FROM mush_carrinho WHERE g=? AND u=? AND asa=?",(g,u,k))
+        else:
+            if delta>0 and (not a or not a['ativa'] or q>a['q']):
+                return False
+            if not r and c.execute("SELECT count(*) FROM mush_carrinho WHERE g=? AND u=?",(g,u)).fetchone()[0]>=20:
+                return False
+            c.execute("INSERT INTO mush_carrinho VALUES(?,?,?,?) ON CONFLICT(g,u,asa) DO UPDATE SET q=excluded.q",(g,u,k,q))
+        return True
+
+
+def total_carrinho(rows):
+    return sum(a['preco']*a['quantidade'] for a in rows)
+
+
+def resumo_carrinho(rows):
+    return "\n".join(f"{a['quantidade']}x {nome_produto(a)[:60]} — {preco(a)} un. — {preco({'preco':a['preco']*a['quantidade']})}" for a in rows)
+
+
+def reservar_carrinho(g,u,ch,rows):
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if not rows or c.execute("SELECT 1 FROM reservas WHERE g=? AND cliente=? AND estado='aberto'",(g,u)).fetchone():
+            return False
+        if not c.execute("SELECT 1 FROM loja WHERE g=? AND catalogo AND pedidos",(g,)).fetchone():
+            return False
+        for a in rows:
+            atual=c.execute("SELECT * FROM asas WHERE g=? AND id=? AND ativa",(g,a['id'])).fetchone()
+            q=a['quantidade']
+            if not atual or q<=0 or atual['q']<q or versao_oferta(atual)!=versao_oferta(a):
+                return False
+        total=total_carrinho(rows)
+        for a in rows:
+            c.execute("UPDATE asas SET q=q-?,rev=rev+1 WHERE id=?",(a['quantidade'],a['id']))
+            c.execute("INSERT INTO mush_linhas VALUES(?,?,?,?,?)",(ch,a['id'],a['nome'],a['preco'],a['quantidade']))
+        c.execute("INSERT INTO reservas(canal,g,cliente,asa,nome_compra,preco_compra,foto_compra) VALUES(?,?,?,?,?,?,?)",(ch,g,u,rows[0]['id'],'Carrinho Mush',total,''))
+        c.execute("""INSERT INTO tickets(canal_id,user_id,categoria,robux,valor,vip,desconto,desconto_aplicado,status,criado_em,metodo_compra,robux_gamepass,vip_use_counted) VALUES(?,?,?,0,?,0,0,0,'Aguardando',datetime('now','localtime'),'Mush',0,0)""",(ch,u,'Carrinho Mush',total/100))
+        c.execute("DELETE FROM mush_carrinho WHERE g=? AND u=?",(g,u))
+        return True
+
+
+def linhas_pedido(ch):
+    with db() as c:
+        return [dict(r) for r in c.execute("SELECT nome,preco,q AS quantidade FROM mush_linhas WHERE canal=? ORDER BY asa",(ch,))]
+
+
 def encerrar(ch, cancelar, *, staff_id=None):
     with db() as c:
         if not c.execute(
@@ -93,7 +152,10 @@ def encerrar(ch, cancelar, *, staff_id=None):
             ("cancelado" if cancelar else "entregue", ch),
         ).rowcount:
             return False
-        if cancelar:
+        if cancelar and c.execute("SELECT 1 FROM mush_linhas WHERE canal=?",(ch,)).fetchone():
+            for r in c.execute("SELECT asa,q FROM mush_linhas WHERE canal=?",(ch,)).fetchall():
+                c.execute("UPDATE asas SET q=q+?,rev=rev+1 WHERE id=?",(r['q'],r['asa']))
+        elif cancelar:
             c.execute(
                 "UPDATE asas SET q=q+1,rev=rev+1 WHERE id=(SELECT asa FROM reservas WHERE canal=?)",
                 (ch,),
@@ -302,6 +364,11 @@ class Painel(discord.ui.View):
     async def itens(self, i, b):
         await abrir_lista(i, tipo="item")
 
+    @discord.ui.button(label="Carrinho", emoji="🛒", custom_id="mush:carrinho")
+    async def carrinho(self,i,b):
+        await i.response.defer(ephemeral=True,thinking=True)
+        await mostrar_carrinho(i)
+
 
 async def atualizar_botoes(bot):
     with db() as c:
@@ -313,7 +380,7 @@ async def atualizar_botoes(bot):
             if msg.author.id != bot.user.id or canal.guild.id != painel["g"]:
                 continue
             ids = {getattr(x, "custom_id", None) for row in msg.components for x in getattr(row, "children", [])}
-            if "mush:abrir" in ids and "mush:itens" not in ids:
+            if "mush:abrir" in ids and "mush:carrinho" not in ids:
                 await msg.edit(view=Painel(loja(painel["g"])["catalogo"]))
         except discord.NotFound as exc:
             if exc.code == 10008:
@@ -479,9 +546,52 @@ def versao_oferta(a):
 _compras_em_andamento = set()
 
 
+async def mostrar_carrinho(i,p=0):
+    rows=linhas_carrinho(i.guild_id,i.user.id)
+    paginas=max(1,(len(rows)+3)//4)
+    p=max(0,min(p,paginas-1))
+    total=total_carrinho(rows)
+    view,corpo=caixa(f"## 🛒 Carrinho · {sum(a['quantidade'] for a in rows)} unidades\n**Total: {preco({'preco':total})}**\nPágina {p+1}/{paginas}")
+    for a in rows[p*4:p*4+4]:
+        corpo.add_item(discord.ui.TextDisplay(resumo_carrinho([a]) + (" · Estoque insuficiente" if not a['ativa'] or a['q']<a['quantidade'] else "")))
+        nav=discord.ui.ActionRow()
+        acao_mush(nav,i,"−","menos",a['tipo'],p,a)
+        acao_mush(nav,i,"+","mais",a['tipo'],p,a)
+        corpo.add_item(nav)
+    nav=discord.ui.ActionRow()
+    acao_mush(nav,i,"Asas","voltar","asa",0)
+    acao_mush(nav,i,"Itens","voltar","item",0)
+    acao_mush(nav,i,"Limpar","limpar","asa",0,estilo=4,desativado=not rows)
+    acao_mush(nav,i,"Comprar","revisar","asa",0,estilo=3,desativado=not rows)
+    corpo.add_item(nav)
+    if paginas>1:
+        nav=discord.ui.ActionRow()
+        acao_mush(nav,i,"Anterior","carrinho","asa",max(0,p-1),desativado=p==0)
+        acao_mush(nav,i,"Próxima","carrinho","asa",min(p+1,paginas-1),desativado=p+1==paginas)
+        corpo.add_item(nav)
+    await i.edit_original_response(view=view,attachments=[])
+
+
+def assinatura_carrinho(rows):
+    import hashlib
+    return hashlib.sha256(repr([(a['id'],a['quantidade'],versao_oferta(a)) for a in rows]).encode()).hexdigest()[:16]
+
+
+async def revisar_carrinho(i):
+    rows=linhas_carrinho(i.guild_id,i.user.id)
+    if not rows:
+        return await mostrar_carrinho(i)
+    view,corpo=caixa("## Confirmar pedido\n"+resumo_carrinho(rows)+"\n**Total PIX: "+preco({'preco':total_carrinho(rows)})+"**")
+    nav=discord.ui.ActionRow()
+    nav.add_item(discord.ui.Button(label="Confirmar compra",style=discord.ButtonStyle.green,custom_id=f"mush2:checkout:{i.user.id}:asa:0:0:{assinatura_carrinho(rows)}"))
+    acao_mush(nav,i,"Voltar ao carrinho","carrinho","asa",0)
+    corpo.add_item(nav)
+    await i.edit_original_response(view=view,attachments=[])
+
+
 async def tratar_catalogo(i, codigo):
     match = re.fullmatch(
-        r"mush2:(ver|comprar|voltar|cancelar|pagina):(\d+):(asa|item):(\d+)(?::(\d+):([a-f0-9]{16}))?",
+        r"mush2:(ver|comprar|voltar|cancelar|pagina|carrinho|mais|menos|limpar|revisar|checkout):(\d+):(asa|item):(\d+)(?::(\d+):([a-f0-9]{16}))?",
         codigo,
     )
     if not match:
@@ -495,6 +605,29 @@ async def tratar_catalogo(i, codigo):
     if chave in _compras_em_andamento:
         return await aviso(i, "Seu pedido já está sendo processado.")
     try:
+        if acao == "carrinho":
+            return await mostrar_carrinho(i,p)
+        if acao == "limpar":
+            with db() as c:
+                c.execute("DELETE FROM mush_carrinho WHERE g=? AND u=?",(g,i.user.id))
+            return await mostrar_carrinho(i)
+        if acao in ("mais","menos"):
+            if not produto or not mudar_carrinho(g,i.user.id,int(produto),1 if acao=="mais" else -1):
+                return await aviso(i,"Estoque insuficiente ou limite de 20 produtos diferentes.")
+            return await mostrar_carrinho(i,p)
+        if acao == "revisar":
+            return await revisar_carrinho(i)
+        if acao == "checkout":
+            rows=linhas_carrinho(g,i.user.id)
+            if not rows or assinatura_carrinho(rows)!=versao:
+                await aviso(i,"O carrinho ou os preços mudaram. Confira novamente.")
+                return await revisar_carrinho(i)
+            _compras_em_andamento.add(chave)
+            try:
+                await comprar(i,rows[0],rows=rows)
+            finally:
+                _compras_em_andamento.discard(chave)
+            return
         if acao == "cancelar":
             return await i.edit_original_response(attachments=[], view=mensagem_catalogo("Compra cancelada."))
         if acao in ("voltar", "pagina"):
@@ -510,8 +643,9 @@ async def tratar_catalogo(i, codigo):
             if not a or not a["q"] or versao_oferta(a) != versao:
                 await ampliado(i, g, p, inicial=True, tipo=tipo)
                 return await aviso(i, "O produto mudou ou está esgotado. Confira o catálogo atualizado.")
-            await i.edit_original_response(attachments=[], view=mensagem_catalogo("Verificando seu pedido…"))
-            await comprar(i, a)
+            if not mudar_carrinho(g,i.user.id,k,1):
+                return await aviso(i,"Estoque insuficiente ou limite de 20 produtos diferentes.")
+            await mostrar_carrinho(i)
         finally:
             _compras_em_andamento.discard(chave)
     except Exception:
@@ -569,6 +703,11 @@ async def ampliado(i, g, p=0, *, inicial=False, tipo="asa"):
         if p+1 < paginas:
             acao_mush(nav, i, "Próxima", "pagina", tipo, p+1)
         corpo.add_item(nav)
+    rows_cart=linhas_carrinho(g,i.user.id)
+    nav=discord.ui.ActionRow()
+    acao_mush(nav,i,f"Carrinho ({sum(a['quantidade'] for a in rows_cart)})","carrinho",tipo,0)
+    acao_mush(nav,i,"Itens" if tipo=="asa" else "Asas","voltar","item" if tipo=="asa" else "asa",0)
+    corpo.add_item(nav)
     await i.edit_original_response(attachments=anexos, view=view)
 
 
@@ -578,7 +717,7 @@ async def selecionar_asa(i, g, k, p, tipo="asa"):
     if not a or not cfg["catalogo"]:
         return await aviso(i, "Item indisponível. Abra o catálogo novamente.")
     ok = bool(cfg["pedidos"] and a["q"])
-    pergunta = "Confirmar compra?" if ok else "Compra indisponível"
+    pergunta = "Adicionar ao carrinho?" if ok else "Compra indisponível"
     view, corpo = caixa(
         f"## {nome_produto(a)}\n**{preco(a)}** · 1 unidade\n{estoque(a)} · {pergunta}", 180
     )
@@ -587,7 +726,7 @@ async def selecionar_asa(i, g, k, p, tipo="asa"):
         corpo.add_item(discord.ui.MediaGallery(discord.MediaGalleryItem(a["foto"])))
 
     botoes = discord.ui.ActionRow()
-    acao_mush(botoes, i, "Confirmar compra", "comprar", tipo, p, a, 3, not ok)
+    acao_mush(botoes, i, "Adicionar ao carrinho", "comprar", tipo, p, a, 3, not ok)
     acao_mush(botoes, i, "Cancelar", "cancelar", tipo, p, estilo=4)
     acao_mush(botoes, i, "Voltar", "voltar", tipo, p)
     corpo.add_item(botoes)
@@ -866,7 +1005,7 @@ async def finalizar(i, cancelar):
         await fila.fechar_mush(i.channel_id)
         return await aviso(i, "Pedido já processado. O estoque não foi alterado novamente.")
 
-    texto = "Pedido cancelado. Unidade devolvida ao estoque." if cancelar else "Entrega confirmada."
+    texto = "Pedido cancelado. Unidades devolvidas ao estoque." if cancelar else "Entrega confirmada."
     try:
         await i.edit_original_response(
             content=texto + " O canal será excluído assim que o histórico for salvo. Se ficar aberto, use Tentar fechar novamente.",
@@ -932,6 +1071,10 @@ async def _publicar_produto(canal, a, config):
     mencoes, permitidas = montar_mencoes_abertura(canal.guild, cliente, config)
     # A imagem é adicionada na mesma mensagem depois do envio dos controles.
     instrucao = "Comprovante recebido. Aguarde a conferência da equipe." if a["comprovante"] else _INSTRUCAO
+    linhas=linhas_pedido(canal.id)
+    if linhas:
+        embed=discord.Embed(title="Pedido Mush",description=resumo_carrinho(linhas)+"\n\n**Total: "+preco(a)+"**\n"+instrucao,color=0xBA85EB)
+        return await canal.send(mencoes,embed=embed,view=Equipe(),allowed_mentions=permitidas)
     embed = card(a, instrucao).set_image(url=None)
     try:
         return await canal.send(mencoes, embed=embed, view=Equipe(), allowed_mentions=permitidas)
@@ -1000,7 +1143,7 @@ async def garantir_abertura(canal, *, novo=False, manual=False):
                 log.exception("Mush %s: falha ao enviar PIX", canal.id)
                 falhas.append("PIX")
         try:
-            if not await _completar_imagem(painel, a):
+            if not linhas_pedido(canal.id) and not await _completar_imagem(painel, a):
                 falhas.append("foto")
         except Exception:
             log.exception("Mush %s: falha ao anexar foto do produto", canal.id)
@@ -1028,7 +1171,7 @@ async def recuperar_aberturas(bot):
             log.exception("Mush %s: falha ao restaurar a abertura", r["canal"])
 
 
-async def comprar(i, a):
+async def comprar(i, a, *, rows=None):
     if not i.response.is_done():
         await i.response.defer()
     g = i.guild_id
@@ -1066,7 +1209,7 @@ async def comprar(i, a):
         ch = await i.guild.create_text_channel(
             name=f"{prefixo}-{i.user.id}", category=cat, overwrites=perms, topic=f"Mush {i.user.id}"
         )
-        reservado = await asyncio.to_thread(reservar, g, i.user.id, ch.id, a, registrar=True)
+        reservado = await asyncio.to_thread(reservar_carrinho, g, i.user.id, ch.id, rows) if rows is not None else await asyncio.to_thread(reservar, g, i.user.id, ch.id, a, registrar=True)
     except Exception:
         log.exception("Mush: falha ao criar canal ou registrar reserva")
         reservado = False
@@ -1090,7 +1233,7 @@ async def comprar(i, a):
         log.exception("Mush %s: falha no envio da abertura", ch.id)
         resultado = "Pendente: avise a equipe para usar /repararmush neste canal."
     detalhe = f"\n{resultado}" if not resultado.startswith("Painel conferido.") else ""
-    await fim(f"Uma unidade reservada. Acesse {ch.mention}.{detalhe}")
+    await fim(f"Pedido reservado. Acesse {ch.mention}.{detalhe}")
 
 
 async def ler_imagem(i, a):
@@ -1387,7 +1530,7 @@ async def detalhes(i, a):
         async def excluir(h):
             with db() as c:
                 ok = c.execute(
-                    "DELETE FROM asas WHERE id=? AND NOT EXISTS(SELECT 1 FROM reservas WHERE asa=? AND estado='aberto')",
+                    "DELETE FROM asas WHERE id=? AND NOT EXISTS(SELECT 1 FROM reservas WHERE asa=? AND estado='aberto') AND NOT EXISTS(SELECT 1 FROM mush_linhas l JOIN reservas r ON r.canal=l.canal WHERE l.asa=asas.id AND r.estado='aberto')",
                     (k, k),
                 ).rowcount
                 if ok:
