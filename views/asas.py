@@ -91,6 +91,7 @@ def reservar(g, u, ch, a, *, registrar=False):
 
 def linhas_carrinho(g,u):
     with db() as c:
+        c.execute("UPDATE mush_carrinho SET q=1 WHERE g=? AND u=? AND q>1",(g,u))
         return [dict(r) for r in c.execute("SELECT a.*, m.q AS quantidade FROM mush_carrinho m JOIN asas a ON a.id=m.asa AND a.g=m.g WHERE m.g=? AND m.u=? ORDER BY a.id", (g,u))]
 
 
@@ -99,7 +100,7 @@ def mudar_carrinho(g,u,k,delta):
         c.execute("BEGIN IMMEDIATE")
         a=c.execute("SELECT * FROM asas WHERE g=? AND id=?",(g,k)).fetchone()
         r=c.execute("SELECT q FROM mush_carrinho WHERE g=? AND u=? AND asa=?",(g,u,k)).fetchone()
-        q=(r[0] if r else 0)+delta
+        q=1 if delta>0 else 0
         if q<=0:
             c.execute("DELETE FROM mush_carrinho WHERE g=? AND u=? AND asa=?",(g,u,k))
         else:
@@ -129,7 +130,7 @@ def reservar_carrinho(g,u,ch,rows):
         for a in rows:
             atual=c.execute("SELECT * FROM asas WHERE g=? AND id=? AND ativa",(g,a['id'])).fetchone()
             q=a['quantidade']
-            if not atual or q<=0 or atual['q']<q or versao_oferta(atual)!=versao_oferta(a):
+            if not atual or q!=1 or atual['q']<q or versao_oferta(atual)!=versao_oferta(a):
                 return False
         total=total_carrinho(rows)
         for a in rows:
@@ -555,11 +556,27 @@ async def mostrar_carrinho(i,p=0):
     p=max(0,min(p,paginas-1))
     total=total_carrinho(rows)
     view,corpo=caixa(f"## 🛒 Carrinho · {sum(a['quantidade'] for a in rows)} unidades\n**Total: {preco({'preco':total})}**\nPágina {p+1}/{paginas}")
+    anexos=[]
     for a in rows[p*4:p*4+4]:
-        corpo.add_item(discord.ui.TextDisplay(resumo_carrinho([a]) + (" · Estoque insuficiente" if not a['ativa'] or a['q']<a['quantidade'] else "")))
+        texto=resumo_carrinho([a]) + (" · Estoque insuficiente" if not a['ativa'] or a['q']<a['quantidade'] else "")
+        url=None
+        if nome_icone(a):
+            try:
+                png=await asyncio.to_thread(miniatura_catalogo,a['id'],a['foto'])
+                if png:
+                    nome=f"carrinho_{a['id']}_{i.id}.png"
+                    anexos.append(discord.File(io.BytesIO(png),filename=nome))
+                    url="attachment://"+nome
+            except Exception:
+                log.exception("Miniatura indisponível no carrinho: %s",a['id'])
+        elif (a['foto'] or '').startswith('https://'):
+            url=a['foto']
+        if url:
+            corpo.add_item(discord.ui.Section(texto,accessory=discord.ui.Thumbnail(url,description=a['nome'])))
+        else:
+            corpo.add_item(discord.ui.TextDisplay(texto))
         nav=discord.ui.ActionRow()
-        acao_mush(nav,i,"−","menos",a['tipo'],p,a)
-        acao_mush(nav,i,"+","mais",a['tipo'],p,a)
+        acao_mush(nav,i,"Remover","menos",a['tipo'],p,a,4)
         corpo.add_item(nav)
     nav=discord.ui.ActionRow()
     acao_mush(nav,i,"Asas","voltar","asa",0)
@@ -572,7 +589,7 @@ async def mostrar_carrinho(i,p=0):
         acao_mush(nav,i,"Anterior","carrinho","asa",max(0,p-1),desativado=p==0)
         acao_mush(nav,i,"Próxima","carrinho","asa",min(p+1,paginas-1),desativado=p+1==paginas)
         corpo.add_item(nav)
-    await i.edit_original_response(view=view,attachments=[])
+    await i.edit_original_response(view=view,attachments=anexos)
 
 
 def assinatura_carrinho(rows):
@@ -672,6 +689,7 @@ async def ampliado(i, g, p=0, *, inicial=False, tipo="asa"):
         titulo += " · Pedidos pausados"
     view, corpo = caixa(titulo)
     anexos = []
+    selecionados={a["id"] for a in linhas_carrinho(g,i.user.id)}
     for a in rows[p*5:p*5+5]:
         url = None
         if nome_icone(a):
@@ -695,7 +713,7 @@ async def ampliado(i, g, p=0, *, inicial=False, tipo="asa"):
             corpo.add_item(discord.ui.TextDisplay(texto))
 
         botoes = discord.ui.ActionRow()
-        acao_mush(botoes, i, "Selecionar", "ver", tipo, p, a, 1)
+        acao_mush(botoes, i, "Selecionado" if a["id"] in selecionados else "Selecionar", "ver", tipo, p, a, 3 if a["id"] in selecionados else 1)
         corpo.add_item(botoes)
         corpo.add_item(discord.ui.Separator())
 
