@@ -751,7 +751,6 @@ class LiberarMush(discord.ui.View):
     @discord.ui.button(label="Liberar recebimento", emoji="🎮", style=discord.ButtonStyle.primary,
                        custom_id="mush:liberar_recebimento")
     async def liberar(self, i, botao):
-        from config import CANAL_AVALIACOES
         await i.response.defer(ephemeral=True, thinking=True)
         if not await is_staff(i):
             return await aviso(i, "Apenas a moderação pode liberar o recebimento.")
@@ -777,8 +776,7 @@ class LiberarMush(discord.ui.View):
             url = link_mush(i.guild_id)
             if not validar_servidor(url):
                 return await aviso(i, "Confira o link em /configbot → Asas Mush → Link do Mush.")
-            aval = i.guild.get_channel(CANAL_AVALIACOES)
-            onde = f"em {aval.mention}" if aval else "no canal de avaliações"
+            onde = "em <#1566827819126751262>"
             texto = (
                 f"🎮 <@{cliente}>, já pode entrar no servidor privado do Mush para receber sua compra!\n"
                 f"**[Entrar no servidor do Mush]({url})**\n\n"
