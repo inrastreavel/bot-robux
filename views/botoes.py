@@ -85,13 +85,13 @@ async def _finalizar_ticket_com_avaliacao(
         embed_ticket.description = "\n".join(linhas)
         embed_ticket.color = discord.Color.dark_grey()
 
-    view_fechada = discord.ui.View.from_message(interaction.message, timeout=None) if interaction.message else discord.ui.View(timeout=None)
-    for item in view_fechada.children:
-        item.disabled = True
     try:
+        view_fechada = discord.ui.View.from_message(interaction.message, timeout=None) if interaction.message else discord.ui.View(timeout=None)
+        for item in view_fechada.children:
+            item.disabled = True
         if interaction.message:
             await interaction.message.edit(embed=embed_ticket, view=view_fechada)
-    except discord.HTTPException:
+    except (discord.HTTPException, ValueError, TypeError):
         # A falha de edição do painel não cancela o fechamento programado.
         pass
 
