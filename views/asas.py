@@ -772,8 +772,6 @@ class LiberarMush(discord.ui.View):
             if not pedido:
                 return await aviso(i, "Pedido fechado ou sem comprovante registrado.")
             cliente = pedido["cliente"]
-            if cliente == i.user.id:
-                return await aviso(i, "Outro moderador precisa liberar seu pedido.")
             if pedido["envio"] is not None:
                 return await aviso(i, "O link já foi enviado neste ticket.")
             url = link_mush(i.guild_id)
