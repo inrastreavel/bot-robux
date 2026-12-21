@@ -33,6 +33,7 @@ def init():
         c.executescript("""
  CREATE TABLE IF NOT EXISTS mush_carrinho(g INTEGER,u INTEGER,asa INTEGER,q INTEGER NOT NULL,PRIMARY KEY(g,u,asa));
  CREATE TABLE IF NOT EXISTS mush_linhas(canal INTEGER,asa INTEGER,nome TEXT,preco INTEGER,q INTEGER,PRIMARY KEY(canal,asa));
+ CREATE TABLE IF NOT EXISTS mush_fotos_pedido(canal INTEGER,asa INTEGER,url TEXT,dados BLOB,PRIMARY KEY(canal,asa));
  CREATE TABLE IF NOT EXISTS mush_servidores(g INTEGER PRIMARY KEY, url TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS mush_liberacoes(canal INTEGER PRIMARY KEY, comprovante INTEGER NOT NULL, envio INTEGER, moderador INTEGER);
  CREATE TABLE IF NOT EXISTS mush_fotos(asa INTEGER PRIMARY KEY, dados BLOB NOT NULL);
@@ -134,6 +135,8 @@ def reservar_carrinho(g,u,ch,rows):
         for a in rows:
             c.execute("UPDATE asas SET q=q-?,rev=rev+1 WHERE id=?",(a['quantidade'],a['id']))
             c.execute("INSERT INTO mush_linhas VALUES(?,?,?,?,?)",(ch,a['id'],a['nome'],a['preco'],a['quantidade']))
+            imagem=c.execute("SELECT dados FROM mush_fotos WHERE asa=?",(a['id'],)).fetchone()
+            c.execute("INSERT INTO mush_fotos_pedido VALUES(?,?,?,?)",(ch,a['id'],a['foto'] or '',imagem[0] if imagem else None))
         c.execute("INSERT INTO reservas(canal,g,cliente,asa,nome_compra,preco_compra,foto_compra) VALUES(?,?,?,?,?,?,?)",(ch,g,u,rows[0]['id'],'Carrinho Mush',total,''))
         c.execute("""INSERT INTO tickets(canal_id,user_id,categoria,robux,valor,vip,desconto,desconto_aplicado,status,criado_em,metodo_compra,robux_gamepass,vip_use_counted) VALUES(?,?,?,0,?,0,0,0,'Aguardando',datetime('now','localtime'),'Mush',0,0)""",(ch,u,'Carrinho Mush',total/100))
         c.execute("DELETE FROM mush_carrinho WHERE g=? AND u=?",(g,u))
@@ -635,8 +638,8 @@ async def tratar_catalogo(i, codigo):
         if not produto:
             return await aviso(i, "Reabra o catálogo para atualizar o pedido.")
         k = int(produto)
-        if acao == "ver":
-            return await selecionar_asa(i, g, k, p, tipo)
+        if acao not in ("ver", "comprar"):
+            return await aviso(i, "Ação inválida.")
         _compras_em_andamento.add(chave)
         try:
             a = next((r for r in catalogo(g, tipo=tipo) if r["id"] == k), None)
@@ -645,7 +648,7 @@ async def tratar_catalogo(i, codigo):
                 return await aviso(i, "O produto mudou ou está esgotado. Confira o catálogo atualizado.")
             if not mudar_carrinho(g,i.user.id,k,1):
                 return await aviso(i,"Estoque insuficiente ou limite de 20 produtos diferentes.")
-            await mostrar_carrinho(i)
+            await ampliado(i, g, p, inicial=True, tipo=tipo)
         finally:
             _compras_em_andamento.discard(chave)
     except Exception:
@@ -706,7 +709,9 @@ async def ampliado(i, g, p=0, *, inicial=False, tipo="asa"):
     rows_cart=linhas_carrinho(g,i.user.id)
     nav=discord.ui.ActionRow()
     acao_mush(nav,i,f"Carrinho ({sum(a['quantidade'] for a in rows_cart)})","carrinho",tipo,0)
+    acao_mush(nav,i,"Comprar","revisar",tipo,p,estilo=3,desativado=not rows_cart or not cfg["pedidos"])
     acao_mush(nav,i,"Itens" if tipo=="asa" else "Asas","voltar","item" if tipo=="asa" else "asa",0)
+    corpo.add_item(discord.ui.TextDisplay("**Total do carrinho: " + preco({"preco":total_carrinho(rows_cart)}) + "**"))
     corpo.add_item(nav)
     await i.edit_original_response(attachments=anexos, view=view)
 
@@ -1105,6 +1110,45 @@ async def _completar_imagem(msg, a):
     return True
 
 
+async def publicar_fotos_carrinho(canal):
+    with db() as c:
+        rows=c.execute("""SELECT l.asa,l.nome,l.preco,l.q,COALESCE(f.url,a.foto,'') AS url,
+                   CASE WHEN f.asa IS NOT NULL THEN f.dados ELSE mf.dados END AS dados
+                   FROM mush_linhas l LEFT JOIN mush_fotos_pedido f ON f.canal=l.canal AND f.asa=l.asa
+                   LEFT JOIN asas a ON a.id=l.asa LEFT JOIN mush_fotos mf ON mf.asa=l.asa
+                   WHERE l.canal=? ORDER BY l.asa""",(canal.id,)).fetchall()
+    if not rows:
+        return True
+    enviados=set()
+    async for msg in canal.history(limit=None):
+        if msg.author.id==canal.guild.me.id:
+            for e in msg.embeds:
+                if e.footer.text:
+                    enviados.add(e.footer.text)
+    ok=True
+    for r in rows:
+        marca=f"Mush produto {r['asa']}"
+        if marca in enviados:
+            continue
+        e=discord.Embed(title=r['nome'],description=f"{r['q']}x · {preco(r)} / unidade · Subtotal: {preco({'preco':r['preco']*r['q']})}",color=0xBA85EB)
+        e.set_footer(text=marca)
+        extra={}
+        if r['url'].startswith('attachment://') and r['dados']:
+            nome=r['url'].split('/')[-1]
+            extra['file']=discord.File(io.BytesIO(r['dados']),filename=nome)
+            e.set_image(url='attachment://'+nome)
+        elif r['url'].startswith('https://'):
+            e.set_image(url=r['url'])
+        else:
+            e.description += "\nImagem indisponível."
+        try:
+            await canal.send(embed=e,**extra)
+        except discord.HTTPException:
+            log.exception("Mush %s: falha ao enviar imagem do produto %s",canal.id,r['asa'])
+            ok=False
+    return ok
+
+
 async def garantir_abertura(canal, *, novo=False, manual=False):
     trava = _aberturas.setdefault(canal.id, asyncio.Lock())
     async with trava:
@@ -1143,7 +1187,10 @@ async def garantir_abertura(canal, *, novo=False, manual=False):
                 log.exception("Mush %s: falha ao enviar PIX", canal.id)
                 falhas.append("PIX")
         try:
-            if not linhas_pedido(canal.id) and not await _completar_imagem(painel, a):
+            if linhas_pedido(canal.id):
+                if not await publicar_fotos_carrinho(canal):
+                    falhas.append("fotos")
+            elif not await _completar_imagem(painel, a):
                 falhas.append("foto")
         except Exception:
             log.exception("Mush %s: falha ao anexar foto do produto", canal.id)
