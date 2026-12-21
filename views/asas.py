@@ -833,6 +833,26 @@ class Equipe(discord.ui.View):
         await finalizar(i, True)
 
 
+class RepetirFechamentoMush(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Tentar fechar novamente", custom_id="mush:repetir_fechamento", style=discord.ButtonStyle.red)
+    async def repetir(self, i, b):
+        await i.response.defer(ephemeral=True, thinking=True)
+        if not await is_staff(i):
+            return await aviso(i, "Apenas a equipe pode fechar pedidos.")
+        fila = i.client.get_cog("Tickets")
+        if fila is None:
+            return await aviso(i, "Sistema de tickets indisponível.")
+        from database.tickets import buscar_ticket
+        ticket = await buscar_ticket(i.channel_id)
+        if not ticket or ticket[12] != "Mush" or ticket[15] is None:
+            return await aviso(i, "Este pedido não possui fechamento pendente.")
+        await fila.fechar_mush(i.channel_id)
+        await aviso(i, "Fechamento solicitado novamente. O estoque não foi alterado.")
+
+
 async def finalizar(i, cancelar):
     if not i.response.is_done():
         await i.response.defer()
@@ -853,8 +873,8 @@ async def finalizar(i, cancelar):
     texto = "Pedido cancelado. Unidade devolvida ao estoque." if cancelar else "Entrega confirmada."
     try:
         await i.edit_original_response(
-            content=texto + " O canal será excluído assim que o histórico for salvo.",
-            view=None,
+            content=texto + " O canal será excluído assim que o histórico for salvo. Se ficar aberto, use Tentar fechar novamente.",
+            view=RepetirFechamentoMush(),
         )
     except discord.HTTPException:
         # O processador pode ter excluído o canal antes da atualização visual.

@@ -58,9 +58,9 @@ async def salvar_anexo(attachment, path):
     tmp = path.with_suffix(path.suffix + ".part")
     motivo = ""
     try:
-        for cached in (False, True, False):
+        for cached in (False, True):
             try:
-                await asyncio.wait_for(attachment.save(tmp, use_cached=cached), timeout=180)
+                await asyncio.wait_for(attachment.save(tmp, use_cached=cached), timeout=12)
                 tamanho = tmp.stat().st_size
                 if tamanho == attachment.size:
                     tmp.replace(path)
@@ -120,6 +120,7 @@ async def gerar_transcript(channel, pasta):
     anexos.mkdir()
     count = 0
     files = 0
+    faltantes = 0
     doc = pasta / 'transcript.html'
     with doc.open('w', encoding='utf-8') as f:
         f.write('''<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Transcript</title><style>body{background:#181a20;color:#e5e7eb;font:15px system-ui;margin:24px auto;max-width:1000px;padding:0 16px}article{border-bottom:1px solid #343740;padding:14px 0;overflow-wrap:anywhere}small{color:#a6adba}a{color:#8cbaff}p,.embed{white-space:pre-wrap;margin:8px 0}.embed{border-left:3px solid #e9b949;background:#22252d;padding:10px}img,video{max-width:100%;max-height:620px;display:block;margin:8px 0}h1{font-size:24px}</style><body>''')
@@ -145,9 +146,14 @@ async def gerar_transcript(channel, pasta):
                     suffix = '.bin'
                 local = f'{attachment.id}{suffix}'
                 path = anexos / local
-                origem = await salvar_anexo_ticket(channel, msg, attachment, path)
+                try:
+                    origem = await salvar_anexo_ticket(channel, msg, attachment, path)
+                except (AnexoIncompleto, discord.HTTPException, asyncio.TimeoutError) as exc:
+                    logging.getLogger(__name__).warning("Anexo indisponível no ticket %s: %s", channel.id, exc)
+                    origem = False
                 if origem is False:
-                    f.write(f"<p>Foto do produto indisponível: {esc(attachment.filename)} (ID {attachment.id}). Não incluída no ZIP.</p>")
+                    faltantes += 1
+                    f.write(f'<p><b>Anexo indisponível — não incluído no ZIP:</b> {esc(attachment.filename)} (ID {attachment.id}, {attachment.size} bytes). {link(attachment.url, "Link original (pode expirar)")}</p>')
                     continue
                 files += 1
                 rel = 'anexos/' + local
@@ -160,8 +166,8 @@ async def gerar_transcript(channel, pasta):
                 elif mime.startswith('audio/'):
                     f.write(f'<audio controls preload="none" src="{esc(rel)}"></audio>')
             f.write('</article>')
-        f.write(f'<p>{count} mensagens • {files} anexos</p></body></html>')
-    return count, files
+        f.write(f'<p>{count} mensagens • {files} anexos salvos • {faltantes} indisponíveis</p></body></html>')
+    return count, files, faltantes
 
 
 def compactar(pasta, destino):
@@ -172,7 +178,7 @@ def compactar(pasta, destino):
 
 
 async def arquivar_ticket(channel, ticket):
-    """Só retorna após o envio integral. Em caso de erro, mantém o ticket."""
+    """Só retorna após o envio do histórico, com registro explícito de anexos indisponíveis."""
     async with aiosqlite.connect(str(DATABASE)) as db:
         await db.execute('CREATE TABLE IF NOT EXISTS transcripts_enviados (ticket_id INTEGER PRIMARY KEY, mensagem_id INTEGER NOT NULL)')
         await db.commit()
@@ -192,7 +198,7 @@ async def arquivar_ticket(channel, ticket):
         root = Path(tmp)
         content = root / 'conteudo'
         content.mkdir()
-        count, files = await gerar_transcript(channel, content)
+        count, files, faltantes = await gerar_transcript(channel, content)
         archive = root / f'ticket-{channel.id}.zip'
         await asyncio.to_thread(compactar, content, archive)
         limit = min(channel.guild.filesize_limit, 24 * 1024 * 1024) - 65536
@@ -200,7 +206,7 @@ async def arquivar_ticket(channel, ticket):
             raise RuntimeError('Limite de upload inválido')
         size = archive.stat().st_size
         parts = (size + limit - 1) // limit
-        embed = discord.Embed(title='📁 Transcript de ticket', color=discord.Color.gold(), description=f'Canal: {discord.utils.escape_markdown(channel.name)}\nID do ticket: `{channel.id}`\nCliente: <@{ticket[1]}> (`{ticket[1]}`)\nCategoria: {ticket[4]}\nRobux no ticket: {ticket[5]}\nValor informado: R$ {float(ticket[6] or 0):.2f}\nMensagens: {count} • Anexos: {files}')
+        embed = discord.Embed(title='📁 Transcript de ticket', color=discord.Color.gold(), description=f'Canal: {discord.utils.escape_markdown(channel.name)}\nID do ticket: `{channel.id}`\nCliente: <@{ticket[1]}> (`{ticket[1]}`)\nCategoria: {ticket[4]}\nRobux no ticket: {ticket[5]}\nValor informado: R$ {float(ticket[6] or 0):.2f}\nMensagens: {count} • Anexos salvos: {files} • Indisponíveis: {faltantes}')
         mentions = discord.AllowedMentions.none()
         if parts == 1:
             file = discord.File(archive)

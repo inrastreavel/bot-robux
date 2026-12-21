@@ -47,6 +47,7 @@ class LojaBot(commands.Bot):
         asas.init()
         self.add_view(asas.Painel())
         self.add_view(asas.Equipe())
+        self.add_view(asas.RepetirFechamentoMush())
         self.add_view(AbrirTicket())
         self.add_view(TicketButtons())
         self.add_view(SupportTicketButtons())

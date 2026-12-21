@@ -54,6 +54,17 @@ class Tickets(commands.Cog):
             resultado = "Falha ao recuperar a abertura. Confira o log do bot."
         await interaction.followup.send(resultado, ephemeral=True)
 
+    @app_commands.command(name="fecharticket", description="Tentar novamente fechar um ticket Mush já processado.")
+    async def fecharticket(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if not await is_staff(interaction):
+            return await interaction.followup.send("Apenas a equipe pode fechar tickets.", ephemeral=True)
+        ticket = await buscar_ticket(interaction.channel_id)
+        if not ticket or ticket[12] != "Mush" or ticket[15] is None:
+            return await interaction.followup.send("Este ticket não possui fechamento Mush pendente.", ephemeral=True)
+        await self.fechar_mush(interaction.channel_id)
+        await interaction.followup.send("Fechamento solicitado. O estoque não foi alterado.", ephemeral=True)
+
     async def fechar_mush(self, canal_id):
         ticket = await buscar_ticket(canal_id)
         if not ticket or ticket[12] != "Mush" or ticket[15] is None:
@@ -137,7 +148,7 @@ class Tickets(commands.Cog):
 
                 etapa = "arquivar histórico"
                 async with self._arquivos:
-                    await asyncio.wait_for(arquivar_ticket(canal, ticket), timeout=240)
+                    await asyncio.wait_for(arquivar_ticket(canal, ticket), timeout=900)
                 atual = await buscar_ticket(canal_id)
                 if not atual or atual[15] != prazo:
                     return
@@ -155,7 +166,7 @@ class Tickets(commands.Cog):
         except Exception as exc:
             self._falhas_fechamento[canal_id] = asyncio.get_running_loop().time() + 60
             logger.exception("[TICKETS] Canal %s, etapa %s. Nova tentativa em 60s.", canal_id, etapa)
-            if canal and ticket and ticket[12] == "Mush" and canal_id not in self._avisados:
+            if canal and ticket and canal_id not in self._avisados:
                 motivo = "Confira as permissões do bot e o canal privado de históricos."
                 if isinstance(exc, AnexoIncompleto):
                     motivo = f"{exc}. O canal será preservado para proteger os comprovantes."
@@ -172,7 +183,8 @@ class Tickets(commands.Cog):
                                 await msg.edit(content=texto, allowed_mentions=discord.AllowedMentions.none())
                             break
                     else:
-                        await canal.send(texto, allowed_mentions=discord.AllowedMentions.none())
+                        from views.asas import RepetirFechamentoMush
+                        await canal.send(texto, allowed_mentions=discord.AllowedMentions.none(), view=RepetirFechamentoMush() if ticket[12] == "Mush" else None)
                     self._avisados.add(canal_id)
                 except discord.HTTPException:
                     pass
