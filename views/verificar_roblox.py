@@ -2,7 +2,6 @@
 import asyncio
 import logging
 import os
-import secrets
 import sqlite3
 import time
 from datetime import datetime, timezone
@@ -91,6 +90,7 @@ PRAZO = 15 * 86400
 LINKS = {gid: f"https://www.roblox.com/pt/communities/{gid}/{nome}#!/about"
          for gid, nome in COMUNIDADES.items()}
 log = logging.getLogger(__name__)
+print("[ROBLOX] Consulta de dias por nick, sem código de perfil.")
 
 
 def canal(nome, cid):
@@ -220,7 +220,7 @@ async def aplicar_cargos(membro, alvo):
 
 
 async def sincronizar(membro, rid, nick, resultados, anterior, agora):
-    """Apenas contas com titularidade confirmada chegam aqui. Grave antes de chamar o Discord."""
+    """O prazo é o do nick informado. A consulta não atesta a titularidade da conta."""
     datas = entradas(resultados, anterior, agora)
     faltam = [gid for gid, ts in datas.items() if ts is None]
     prazo = None if faltam else max(datas.values()) + PRAZO
@@ -244,7 +244,7 @@ async def obter_membro(client, uid):
     return guild.get_member(uid) or await guild.fetch_member(uid)
 
 
-async def resultado(interaction, rid, nick, confirmado=False):
+async def resultado(interaction, rid, nick):
     uid = interaction.user.id
     membro = await obter_membro(interaction.client, uid)
     anterior = await db.vinculo(SERVIDOR, uid)
@@ -255,25 +255,22 @@ async def resultado(interaction, rid, nick, confirmado=False):
     datas = entradas(resultados, anterior, agora)
     embed = resumo(nick, datas, resultados, agora)
     faltam = [gid for gid, ts in datas.items() if ts is None]
-    if not anterior and not confirmado and not faltam:
-        view = ConfirmarConta(uid, rid, nick)
-        embed.add_field(name="Confirme que a conta é sua",
-            value=f"Coloque o código abaixo na descrição do [seu perfil Roblox](https://www.roblox.com/users/{rid}/profile) "
-                  "sem apagar o texto atual. Salve e clique em **Confirmar minha conta** em até 10 minutos. Se expirar, use /boasvindas no servidor. "
-                  f"Depois pode retirar o código.\n```{view.codigo}```", inline=False)
-        return embed, view
-    estado = None
-    if anterior or (confirmado and not faltam):
-        estado, prazo = await sincronizar(membro, rid, nick, resultados, anterior, agora)
+    # O nick de outra pessoa continua consultável, sem transferir seu cadastro.
+    if anterior or not faltam:
+        try:
+            estado, prazo = await sincronizar(membro, rid, nick, resultados, anterior, agora)
+        except sqlite3.IntegrityError as erro:
+            if getattr(erro, "sqlite_errorname", None) != "SQLITE_CONSTRAINT_UNIQUE":
+                raise
+            embed.add_field(name="Consulta de dias", value="Esse nick já está cadastrado em outro Discord. Seus cargos não foram alterados.", inline=False)
+            return embed, Repetir()
     if faltam:
         embed.add_field(name="Falta entrar", value="Entre pelas opções abaixo e verifique novamente.", inline=False)
         return embed, Repetir(faltam)
-    if confirmado:
-        embed.add_field(name="Conta confirmada", value="Já pode tirar o código do perfil.", inline=False)
     if estado == "pendente":
         embed.add_field(name="Verificação salva", value="Não consegui atualizar seus cargos. Vou tentar novamente. Avise a equipe se persistir.", inline=False)
     elif estado == "liberado":
-        embed.add_field(name="✅ Cargo +15 dias", value="Você já pode pedir por Grupo.", inline=False)
+        embed.add_field(name="✅ Cargo +15 dias", value="A conta informada completou 15 dias nas duas comunidades.", inline=False)
     else:
         embed.add_field(name="⏳ Cargo -14 dias",
             value=f"Previsão para +15 dias em <t:{int(prazo)}:f> (<t:{int(prazo)}:R>). "
@@ -282,51 +279,19 @@ async def resultado(interaction, rid, nick, confirmado=False):
     return embed, Repetir()
 
 
-async def processar(interaction, nick, rid=None):
+async def processar(interaction, nick):
     try:
-        confirmado = rid is not None
-        if not confirmado:
-            rid, nick = await buscar_id_roblox(nick)
-            if not rid:
-                raise RuntimeError("Não encontrei esse usuário. Digite o nome da conta, sem @, em vez do nome de exibição.")
+        rid, nick = await buscar_id_roblox(nick)
+        if not rid:
+            raise RuntimeError("Não encontrei esse usuário. Digite o nome da conta, sem @, em vez do nome de exibição.")
         async with interaction.client.get_cog("BoasVindas").trava(interaction.user.id):
-            embed, view = await resultado(interaction, rid, nick, confirmado)
-    except sqlite3.IntegrityError:
-        embed, view = tela("Conta já vinculada", "Esta conta já está ligada a outro Discord. Fale com o suporte."), Repetir()
+            embed, view = await resultado(interaction, rid, nick)
     except RuntimeError as erro:
         embed, view = tela("Verificação indisponível", str(erro)), Repetir()
     except Exception:
         log.exception("Erro na verificação Roblox")
         embed, view = tela("Verificação indisponível", "Não consegui concluir a consulta. Tente novamente em instantes."), Repetir()
     await interaction.edit_original_response(content=None, embed=embed, view=view)
-
-
-class ConfirmarConta(discord.ui.View):
-    def __init__(self, uid, rid, nick):
-        super().__init__(timeout=600)
-        self.uid, self.rid, self.nick = uid, rid, nick
-        self.codigo = "RBX-" + secrets.token_hex(8)
-
-    @discord.ui.button(label="Confirmar minha conta", style=discord.ButtonStyle.success)
-    async def confirmar(self, interaction, button):
-        if interaction.user.id != self.uid:
-            return await interaction.response.send_message("Use sua própria verificação.", ephemeral=True)
-        await interaction.response.defer()
-        try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
-                async with session.get(f"https://users.roblox.com/v1/users/{self.rid}") as resp:
-                    resp.raise_for_status()
-                    perfil = await resp.json()
-        except (aiohttp.ClientError, TimeoutError, ValueError):
-            return await interaction.followup.send("Não consegui consultar seu perfil. Tente novamente.", ephemeral=True)
-        if self.codigo not in (perfil.get("description") or ""):
-            return await interaction.followup.send("Ainda não encontrei o código na descrição. Salve e tente novamente.", ephemeral=True)
-        self.stop()
-        await processar(interaction, self.nick, self.rid)
-
-    @discord.ui.button(label="Corrigir nick")
-    async def corrigir(self, interaction, button):
-        await interaction.response.send_modal(VerificarRobloxModal(editar=True))
 
 
 class VerificarRobloxModal(discord.ui.Modal, title="Verificar tempo nas comunidades"):
