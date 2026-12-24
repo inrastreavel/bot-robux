@@ -230,3 +230,7 @@ class AbrirTicket(discord.ui.View):
     ):
         await interaction.response.send_modal(VerificarRobloxModal())
 
+    @discord.ui.button(label="Resgatar cupom", emoji="🎟️", style=discord.ButtonStyle.secondary,
+                       custom_id="campany:cupom", row=1, disabled=True)
+    async def cupom(self, interaction, button):
+        await interaction.response.send_message("O resgate de cupons ainda não está disponível.", ephemeral=True)

@@ -131,6 +131,11 @@ async def criar_banco():
         )
         """)
 
+        from database.configuracoes import migrar_plus
+        from database.campany import preparar
+        await migrar_plus(db)
+        await preparar(db)
+
         # STAFF
         await db.execute("""
         CREATE TABLE IF NOT EXISTS staff (

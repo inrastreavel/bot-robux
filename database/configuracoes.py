@@ -16,7 +16,9 @@ DEFAULT_CONFIG = {
     # e R$0,03 por cada Robux que sobrar.
     "group_price_per_1000": "27.00",
     "group_price_per_remainder_robux": "0.03",
-    "plus_price_per_1000": "38.00",
+    "plus_price_per_1000": "40.50",
+    "plus_price_per_100": "4.50",
+    "_plus_calculator_version": 2,
     "gamepass_price_per_1000": "42.00",
     # Multiplicador conservador informado pelo dono da loja.
     "gamepass_fee_multiplier": "1.429",
@@ -51,6 +53,20 @@ DEFAULT_CONFIG = {
 }
 
 
+async def migrar_plus(db):
+    """Executada no início, na mesma transação do esquema. Só muda a tabela Plus."""
+    cursor = await db.execute("SELECT valor FROM configuracoes WHERE chave=?", (CONFIG_KEY,))
+    row = await cursor.fetchone()
+    if not row:
+        return
+    saved = json.loads(row[0])
+    if saved.get("_plus_calculator_version", 0) < 2:
+        for key in ("plus_price_per_1000", "plus_price_per_100", "_plus_calculator_version"):
+            saved[key] = DEFAULT_CONFIG[key]
+        await db.execute("UPDATE configuracoes SET valor=? WHERE chave=?",
+                         (json.dumps(saved, ensure_ascii=False), CONFIG_KEY))
+
+
 async def obter_configuracoes() -> dict:
     """Retorna as configurações salvas combinadas com os padrões."""
     config = deepcopy(DEFAULT_CONFIG)
@@ -72,17 +88,10 @@ async def obter_configuracoes() -> dict:
         except (TypeError, json.JSONDecodeError):
             saved = {}
 
-    # Migração única: restaura a calculadora por Grupo à regra do código
-    # original enviado pelo usuário. Isso também corrige o valor 42/1.000 e
-    # os pacotes fixos que foram introduzidos por engano na atualização.
-    # Depois desta migração, o administrador ainda pode editar os dois
-    # parâmetros pelo /configbot.
-    if saved.get("_group_calculator_version") != GROUP_CALCULATOR_VERSION:
-        config["group_price_per_1000"] = DEFAULT_CONFIG["group_price_per_1000"]
-        config["group_price_per_remainder_robux"] = DEFAULT_CONFIG["group_price_per_remainder_robux"]
-        config["_group_calculator_version"] = GROUP_CALCULATOR_VERSION
-        config.pop("group_packages", None)
-        await salvar_configuracoes(config)
+    # Não redefinir os preços de Grupo nem outros ajustes legados.
+    if saved.get("_plus_calculator_version", 0) < 2:
+        for key in ("plus_price_per_1000", "plus_price_per_100", "_plus_calculator_version"):
+            config[key] = DEFAULT_CONFIG[key]
 
     methods = deepcopy(DEFAULT_CONFIG["enabled_methods"])
     methods.update(config.get("enabled_methods") or {})
@@ -92,7 +101,6 @@ async def obter_configuracoes() -> dict:
     # usa pacotes fixos: sempre segue a fórmula original acima.
     if "gamepass_packages" not in saved or not isinstance(config.get("gamepass_packages"), dict):
         config["gamepass_packages"] = deepcopy(DEFAULT_CONFIG["gamepass_packages"])
-    config.pop("group_packages", None)
     return config
 
 

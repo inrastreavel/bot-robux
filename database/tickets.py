@@ -70,6 +70,8 @@ async def criar_ticket(
                 int(vip_use_counted),
             ),
         )
+        if metodo_compra == "Plus":
+            await db.execute("INSERT INTO pedidos_plus(canal_id) VALUES(?)", (canal_id,))
         await db.commit()
         return True
 

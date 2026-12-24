@@ -44,7 +44,17 @@ def criar_embed_resultado(
             inline=False,
         )
     elif metodo == "Plus":
-        embed.add_field(name="Taxa aplicada", value="Preço configurado por 1.000 Robux", inline=False)
+        precos = config or {}
+        tabela = "  •  ".join(f"{formatar_robux(q)} = {formatar_reais(calcular_plus(q, precos))}"
+                             for q in (100, 250, 500, 1000))
+        embed.add_field(name="⭐ Tabela Plus", value=tabela, inline=False)
+        milhares, resto = divmod(quantidade, 1000)
+        partes = []
+        if milhares:
+            partes.append(f"{milhares} × 1.000 por {formatar_reais(calcular_plus(1000, precos))} cada")
+        if resto:
+            partes.append(f"{resto} Robux por {formatar_reais(calcular_plus(resto, precos))}")
+        embed.add_field(name="Seu cálculo", value=" + ".join(partes), inline=False)
     else:
         embed.add_field(name="Taxa aplicada", value="Tabela de compra por Grupo", inline=False)
 
@@ -200,6 +210,8 @@ class QuantidadeRobuxModal(discord.ui.Modal):
     def __init__(self, metodo: str):
         super().__init__(title=f"Calculadora • {metodo}")
         self.metodo = metodo
+        if metodo == "Plus":
+            self.robux.placeholder = "Ex.: 1450"
 
     async def on_submit(self, interaction: discord.Interaction):
         raw = str(self.robux.value).strip().replace(".", "").replace(",", "")

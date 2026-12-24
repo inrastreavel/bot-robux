@@ -535,6 +535,9 @@ class Tickets(commands.Cog):
         else:
             vip_aplicado = bool(ticket[9]) or bool(ticket[14])
             view = TicketButtons(vip_aplicado=vip_aplicado)
+            if ticket[12] == "Plus" and ticket[2]:
+                from database.campany import pix_enviado
+                view.assumir.disabled = await pix_enviado(interaction.channel.id)
             if str(ticket[12] or "") == "Gamepass":
                 view.add_item(TutorialGamepassTicketButton())
 

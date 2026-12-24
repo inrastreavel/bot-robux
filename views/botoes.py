@@ -220,42 +220,56 @@ class TicketButtons(discord.ui.View):
                 ephemeral=True
             )
 
-        await assumir_ticket(
-            interaction.channel.id,
-            interaction.user.id
-        )
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        canal = interaction.channel
+        ticket = await buscar_ticket(canal.id)
+        if not ticket or ticket[15] or str(ticket[10]).lower() in ("fechado", "finalizado"):
+            return await interaction.followup.send("Ticket indisponível.", ephemeral=True)
+
+        aviso = "✅ Atendimento assumido."
+        if ticket[12] == "Plus":
+            from database.campany import reservar_plus, concluir_envio
+            estado, pix = await reservar_plus(interaction.guild_id, canal.id, interaction.user.id)
+            if estado == "sem_pix":
+                return await interaction.followup.send(
+                    "Seu PIX Plus não está cadastrado. Peça a um administrador para usar "
+                    "**/configbot → Chave PIX Plus** com seu ID. O ticket continua disponível.", ephemeral=True)
+            if estado == "legado":
+                aviso += " Este pedido é anterior à atualização. Confira o PIX original antes de orientar o cliente."
+            elif estado != "enviar":
+                return await interaction.followup.send("Este pedido já foi assumido ou está indisponível.", ephemeral=True)
+            else:
+                try:
+                    msg = await enviar_pix_automatico(canal, {}, ticket[6], "Plus", pix_plus=pix)
+                except (discord.HTTPException, OSError, TimeoutError):
+                    await concluir_envio(canal.id, None)
+                    return await interaction.followup.send(
+                        "Falha ao enviar o PIX. O pedido está reservado para você. Confira o canal e clique novamente em Assumir.", ephemeral=True)
+                await concluir_envio(canal.id, msg.id)
+                aviso += " Seu PIX Plus foi enviado no ticket."
+        else:
+            await assumir_ticket(canal.id, interaction.user.id)
 
         if interaction.message.embeds:
-
-            embed = interaction.message.embeds[0]
-
-            if embed.description:
-
-                embed.description = (
-                    embed.description
-                    .replace(
-                        "🟢 Aguardando atendimento",
-                        "🟡 Em Atendimento"
-                    )
-                    .replace(
-                        "Nenhum",
-                        interaction.user.mention
-                    )
-                )
-
-            button.disabled = True
-
-            await interaction.response.edit_message(
-                embed=embed,
-                view=self
-            )
-
-        else:
-
-            await interaction.response.send_message(
-                "✅ Atendimento assumido.",
-                ephemeral=True
-            )
+            embed = interaction.message.embeds[0].copy()
+            linhas = (embed.description or "").splitlines()
+            for i, linha in enumerate(linhas):
+                if linha.startswith("📌 **Status:**"):
+                    linhas[i] = "📌 **Status:** 🟡 Em Atendimento"
+                elif linha.startswith("👮 **Atendente:**"):
+                    linhas[i] = f"👮 **Atendente:** {interaction.user.mention}"
+            embed.description = "\n".join(linhas)
+            # Nunca desative o botão de uma view persistente compartilhada.
+            view = TicketButtons(vip_aplicado=bool(ticket[9] or ticket[14]))
+            view.assumir.disabled = True
+            if ticket[12] == "Gamepass":
+                from views.tutorial_gamepass import TutorialGamepassTicketButton
+                view.add_item(TutorialGamepassTicketButton())
+            try:
+                await interaction.message.edit(embed=embed, view=view)
+            except discord.HTTPException:
+                aviso += " Não consegui atualizar o painel."
+        await interaction.followup.send(aviso, ephemeral=True)
 
     @discord.ui.button(
         label="👑 Usar VIP",

@@ -11,7 +11,8 @@ from database.vip import obter_usos, ajustar_usos, mes_atual
 EDITABLE_FIELDS = {
     "group_price_per_1000": ("Grupo • preço por 1.000 completos", "27.00", "Padrão original: 27,00"),
     "group_price_per_remainder_robux": ("Grupo • preço por Robux restante", "0.03", "Padrão original: 0,03"),
-    "plus_price_per_1000": ("Plus • preço por 1.000 Robux", "38.00", "Ex.: 38,00"),
+    "plus_price_per_1000": ("Plus • preço por 1.000 completos", "40.50", "Ex.: 40,50"),
+    "plus_price_per_100": ("Plus • preço por 100 do restante", "4.50", "Proporcional. Ex.: 4,50"),
     "gamepass_price_per_1000": ("Gamepass • preço por 1.000 Robux", "42.00", "Ex.: 42,00"),
     "gamepass_fee_multiplier": ("Gamepass • multiplicador da taxa", "1.429", "Padrão: 1,429"),
     "vip_discount_percent": ("Desconto VIP da compra por Grupo (%)", "7", "Ex.: 7"),
@@ -53,7 +54,7 @@ def resumo_config(config: dict) -> discord.Embed:
         name="💰 Preços atuais",
         value=(
             f"**Grupo:** R$ {config['group_price_per_1000']} por 1.000 completos + R$ {config['group_price_per_remainder_robux']} por Robux restante\n"
-            f"**Plus:** R$ {config['plus_price_per_1000']} / 1.000\n"
+            f"**Plus:** {fmt(config['plus_price_per_1000'])} por 1.000 completos + {fmt(config['plus_price_per_100'])} por 100 restantes (proporcional)\n"
             f"**Gamepass:** R$ {config['gamepass_price_per_1000']} / 1.000\n"
             f"**Multiplicador Gamepass:** {config['gamepass_fee_multiplier']}\n"
             f"**VIP (Grupo):** {config['vip_discount_percent']}% — {config['vip_uses_per_month']} uso(s)/mês"
@@ -90,7 +91,7 @@ def resumo_config(config: dict) -> discord.Embed:
         ),
         inline=False,
     )
-    embed.add_field(name="💳 Configuração PIX", value=pix_status, inline=False)
+    embed.add_field(name="💳 Chave PIX Grupo", value=pix_status + "\n**PIX Plus** • Configure por ID do atendente no botão abaixo.", inline=False)
     return embed
 
 
@@ -119,6 +120,8 @@ class EditarValorModal(discord.ui.Modal):
 
         if not numero.is_finite() or numero < 0:
             return await interaction.response.send_message("❌ O valor precisa ser um número positivo.", ephemeral=True)
+        if self.chave.startswith("plus_") and (numero < Decimal("0.01") or numero > 999999 or numero != numero.quantize(Decimal("0.01"))):
+            return await interaction.response.send_message("Digite um preço positivo com até duas casas decimais.", ephemeral=True)
         if self.chave == "gamepass_fee_multiplier" and not (Decimal("1") <= numero <= Decimal("5")):
             return await interaction.response.send_message("❌ O multiplicador deve ficar entre 1 e 5. Exemplo: 1,429", ephemeral=True)
         if self.chave == "vip_discount_percent" and numero > 100:
@@ -148,7 +151,7 @@ class ConfigPrecosView(discord.ui.View):
 class PrecoSelect(discord.ui.Select):
     def __init__(self):
         options = [
-            discord.SelectOption(label=label[:100], value=key, description=f"Atual: {default}"[:100])
+            discord.SelectOption(label=label[:100], value=key, description=f"Padrão: {default}"[:100])
             for key, (label, default, _hint) in EDITABLE_FIELDS.items()
         ]
         super().__init__(placeholder="Escolha qual valor deseja editar", min_values=1, max_values=1, options=options)
@@ -329,7 +332,7 @@ class EditarCargosTicketModal(discord.ui.Modal, title="Cargos mencionados nos ti
         )
 
 
-class ConfigurarPixModal(discord.ui.Modal, title="Configurar chaves PIX"):
+class ConfigurarPixModal(discord.ui.Modal, title="Chave PIX Grupo"):
     recebedor = discord.ui.TextInput(
         label="Nome de quem vai receber",
         placeholder="Nome completo do titular da chave PIX",
@@ -365,6 +368,8 @@ class ConfigurarPixModal(discord.ui.Modal, title="Configurar chaves PIX"):
         chave2 = str(self.chave2.value).strip()
         modo = str(self.modo.value).strip().casefold()
 
+        if any("`" in chave or "\n" in chave or "\r" in chave for chave in (chave1, chave2)):
+            return await interaction.response.send_message("Cole somente a chave, sem formatação.", ephemeral=True)
         if modo not in {"1", "2", "ambas"}:
             return await interaction.response.send_message("❌ No campo de envio, digite somente `1`, `2` ou `ambas`.", ephemeral=True)
         if modo == "1" and not chave1:
@@ -386,7 +391,7 @@ class ConfigurarPixModal(discord.ui.Modal, title="Configurar chaves PIX"):
 
         ativas = {"1": "somente a chave 1", "2": "somente a chave 2", "ambas": "as chaves configuradas"}[modo]
         await interaction.response.send_message(
-            f"✅ Nome do recebedor e chaves PIX salvos. O bot enviará {ativas} nos tickets de compra.",
+            f"✅ Nome do recebedor e chaves PIX salvos. O bot usará {ativas} nos pedidos que utilizam o PIX geral. O Plus tem cadastro separado.",
             ephemeral=True,
         )
 
@@ -451,6 +456,83 @@ class GerenciarUsosVIPView(discord.ui.View):
         modal = AjustarUsosVIPModal(usuario.id)
         modal.title = f"VIP: {usos}/{limite} usados"[:45]
         await interaction.response.send_modal(modal)
+
+
+class IdentificarAtendente(discord.ui.Modal, title="Chave PIX Plus • Atendente"):
+    conta = discord.ui.TextInput(label="ID do Discord do atendente", min_length=15, max_length=19)
+
+    async def on_submit(self, interaction):
+        if not somente_admin(interaction):
+            return await interaction.response.send_message("Apenas administradores.", ephemeral=True)
+        raw = self.conta.value.strip()
+        if not raw.isascii() or not raw.isdecimal() or not 0 < int(raw) < 2**63:
+            return await interaction.response.send_message("Confira o ID numérico da conta.", ephemeral=True)
+        from database.campany import obter_pix
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        staff = int(raw)
+        pix = await obter_pix(interaction.guild_id, staff)
+        membro = interaction.guild.get_member(staff)
+        if membro is None:
+            try:
+                membro = await interaction.guild.fetch_member(staff)
+            except discord.NotFound:
+                pass
+            except discord.HTTPException:
+                return await interaction.followup.send("Não consegui consultar esse membro. Tente novamente.", ephemeral=True)
+        if (not membro or membro.bot) and not pix:
+            return await interaction.followup.send("Esse ID não pertence a um atendente do servidor.", ephemeral=True)
+        estado = "Cadastro existente" if pix else "Sem cadastro"
+        await interaction.followup.send(
+            f"**PIX Plus** • <@{staff}> (`{staff}`)\n{estado}. Confira a conta antes de salvar. "
+            "O cadastro não concede permissão de atendimento.",
+            view=EditarAtendente(staff, bool(membro and not membro.bot)), ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none())
+
+
+class EditarAtendente(discord.ui.View):
+    def __init__(self, staff, ativo):
+        super().__init__(timeout=300)
+        self.staff = staff
+        self.ativo = ativo
+
+    @discord.ui.button(label="Cadastrar / editar PIX", style=discord.ButtonStyle.primary)
+    async def editar(self, interaction, button):
+        if not somente_admin(interaction):
+            return await interaction.response.send_message("Apenas administradores.", ephemeral=True)
+        from database.campany import obter_pix
+        pix = await obter_pix(interaction.guild_id, self.staff)
+        modal = PixPlusModal(self.staff, self.ativo)
+        if pix:
+            modal.nome.default, modal.chave.default = pix
+        await interaction.response.send_modal(modal)
+
+
+class PixPlusModal(discord.ui.Modal):
+    nome = discord.ui.TextInput(label="Nome do recebedor", max_length=100, required=False)
+    chave = discord.ui.TextInput(label="Chave PIX Plus", max_length=200, required=False)
+    remover = discord.ui.TextInput(label="Para excluir o cadastro, digite REMOVER", required=False, max_length=7)
+
+    def __init__(self, staff, ativo):
+        super().__init__(title=f"PIX Plus • {staff}")
+        self.staff = staff
+        self.ativo = ativo
+
+    async def on_submit(self, interaction):
+        if not somente_admin(interaction):
+            return await interaction.response.send_message("Apenas administradores.", ephemeral=True)
+        from database.campany import salvar_pix
+        nome, chave = self.nome.value.strip(), self.chave.value.strip()
+        apagar = self.remover.value.strip().upper()
+        if apagar == "REMOVER":
+            nome = chave = ""
+        elif apagar or not self.ativo or not nome or not chave or "`" in chave or not chave.isprintable() or any(c.isspace() for c in chave):
+            return await interaction.response.send_message(
+                "Confira o membro, o nome do titular e a chave sem espaços. Para apagar, digite REMOVER.", ephemeral=True)
+        await salvar_pix(interaction.guild_id, self.staff, nome, chave)
+        acao = "salvo" if chave else "removido"
+        await interaction.response.send_message(
+            f"✅ PIX Plus {acao} para <@{self.staff}>. Os pagamentos já enviados permanecem iguais.",
+            ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
 class ConfigBotView(discord.ui.View):
@@ -539,7 +621,7 @@ class ConfigBotView(discord.ui.View):
         modal.cargo3.default = str(atuais[2]) if len(atuais) > 2 else ""
         await interaction.response.send_modal(modal)
 
-    @discord.ui.button(label="Configurar chaves PIX", emoji="💳", style=discord.ButtonStyle.secondary, row=3)
+    @discord.ui.button(label="Chave PIX Grupo", emoji="💳", style=discord.ButtonStyle.secondary, row=3)
     async def pix(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not somente_admin(interaction):
             return await interaction.response.send_message("❌ Apenas administradores podem alterar isso.", ephemeral=True)
@@ -550,6 +632,13 @@ class ConfigBotView(discord.ui.View):
         modal.chave2.default = str(config.get("pix_key_2", "") or "")
         modal.modo.default = str(config.get("pix_active_mode", "ambas") or "ambas")
         await interaction.response.send_modal(modal)
+
+
+    @discord.ui.button(label="Chave PIX Plus", emoji="⭐", style=discord.ButtonStyle.primary, row=3)
+    async def pix_plus(self, interaction, button):
+        if not somente_admin(interaction):
+            return await interaction.response.send_message("Apenas administradores.", ephemeral=True)
+        await interaction.response.send_modal(IdentificarAtendente())
 
 
 class ConfigBot(commands.Cog):
@@ -576,4 +665,3 @@ class ConfigBot(commands.Cog):
 
 async def setup(bot):
     await bot.add_cog(ConfigBot(bot))
-

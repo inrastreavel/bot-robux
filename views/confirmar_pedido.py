@@ -116,6 +116,8 @@ class ConfirmarPedido(discord.ui.View):
             embed.add_field(name="💎 Robux desejados", value=formatar_robux(self.robux), inline=True)
             embed.add_field(name="💰 Valor do pedido", value=formatar_reais(self.valor), inline=True)
 
+            if self.metodo == "Plus":
+                embed.add_field(name="💳 PIX Plus", value="Aguarde um atendente assumir. A chave dele aparecerá aqui no ticket.", inline=False)
             if self.metodo == "Gamepass":
                 embed.add_field(
                     name="🎮 Valor que deve colocar na Gamepass",
@@ -162,7 +164,8 @@ class ConfirmarPedido(discord.ui.View):
 
             mencoes, allowed_mentions = montar_mencoes_abertura(interaction.guild, interaction.user, config)
             await canal.send(content=mencoes, embed=embed, view=ticket_view, allowed_mentions=allowed_mentions)
-            await enviar_pix_automatico(canal, config, self.valor, self.metodo)
+            if self.metodo != "Plus":
+                await enviar_pix_automatico(canal, config, self.valor, self.metodo)
 
             for item in self.children:
                 item.disabled = True

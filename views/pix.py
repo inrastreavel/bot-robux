@@ -1,8 +1,7 @@
 """Botões para disponibilizar a cópia das chaves PIX no Discord.
 
 O Discord não permite que bots escrevam diretamente na área de transferência
-do usuário. O botão responde em mensagem privada com a chave em bloco de código,
-que oferece a cópia nativa no computador e a seleção/cópia por toque no celular.
+do usuário. A resposta efêmera contém apenas a chave para usar Copiar mensagem.
 """
 
 import re
@@ -41,8 +40,9 @@ class PixCopyView(discord.ui.View):
             )
 
         await interaction.response.send_message(
-            f"📋 **Chave PIX {indice} — copie abaixo:**\n```{chave}```",
+            chave,
             ephemeral=True,
+            suppress_embeds=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )
 

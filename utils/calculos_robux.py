@@ -30,8 +30,11 @@ def calcular_grupo(quantidade: int, config: dict) -> Decimal:
 
 
 def calcular_plus(quantidade: int, config: dict) -> Decimal:
-    valor = Decimal(quantidade) * Decimal(str(config["plus_price_per_1000"])) / Decimal(1000)
-    return dinheiro(valor)
+    # A tabela dá desconto só nos milhares completos. Arredonde apenas o total.
+    milhares, resto = divmod(int(quantidade), 1000)
+    mil = decimal_seguro(config.get("plus_price_per_1000", "40.50"))
+    cem = decimal_seguro(config.get("plus_price_per_100", "4.50"))
+    return dinheiro(milhares * mil + resto * cem / 100)
 
 
 def calcular_gamepass(quantidade: int, config: dict) -> Decimal:

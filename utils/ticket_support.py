@@ -198,11 +198,17 @@ async def enviar_pix_automatico(
     config,
     valor,
     metodo,
-    atualizacao=False
+    atualizacao=False,
+    *, pix_plus=None,
 ):
     if metodo not in PURCHASE_METHODS:
         return
 
+    if metodo == "Plus":
+        if not pix_plus:
+            return
+        # Um ticket Plus nunca herda a segunda chave ou o recebedor geral.
+        config = {"pix_receiver_name": pix_plus[0], "pix_key_1": pix_plus[1], "pix_active_mode": "1"}
     chaves = chaves_pix_ativas(config)
 
     if not chaves:
@@ -258,7 +264,8 @@ async def enviar_pix_automatico(
         "Envie seu nome de usuário (username), não apenas o nome de exibição, e confira se está escrito corretamente."
     ])
 
-    await canal.send(
+    linhas.append("📋 Clique em **Copiar PIX** e copie a mensagem que aparecer só para você. No celular, toque e segure a mensagem.")
+    return await canal.send(
         content="\n\n".join(linhas),
         view=PixCopyView(indices_chaves=[indice for indice, _ in chaves]),
         allowed_mentions=discord.AllowedMentions.none(),
