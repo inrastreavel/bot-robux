@@ -15,7 +15,12 @@ import aiosqlite
 
 from database import database, campany
 from database.vip import obter_usos
-from utils.calculos_robux import calcular_grupo, calcular_desconto_vip, formatar_reais, formatar_robux
+from utils.calculos_robux import (
+    calcular_grupo, calcular_desconto_vip, calcular_plus, calcular_gamepass,
+    calcular_quantidade_gamepass, formatar_reais, formatar_robux,
+)
+from views.calculadora_metodos import criar_embed_resultado
+from views.confirmar_pedido import ConfirmarPedido, _pedidos_em_abertura
 from views import verificar_roblox as roblox
 from views.tutorial_gamepass import TutorialGamepassView
 from views.verificar_roblox import VerificarRobloxModal
@@ -244,7 +249,7 @@ class AbrirTicket(discord.ui.View):
 
 log = logging.getLogger(__name__)
 VALOR_CUPOM = Decimal("4.00")
-em_abertura = set()
+em_abertura = _pedidos_em_abertura
 
 
 def tem_vip(membro, config):
@@ -314,7 +319,79 @@ class QuantidadeGrupo(discord.ui.Modal, title="Comprar/Calcular Robux"):
         if not 1 <= qtd <= 1_000_000:
             return await i.response.send_message("Escolha de 1 a 1.000.000 Robux.", ephemeral=True)
         await i.response.defer(ephemeral=True, thinking=True)
-        await oferecer(i, qtd)
+        await escolher_modalidade(i, qtd)
+
+
+async def escolher_modalidade(i, qtd):
+    embed = discord.Embed(
+        title="🛒 Escolha como deseja comprar",
+        description=f"Você deseja receber **{formatar_robux(qtd)} Robux**. Selecione uma modalidade para calcular o valor.",
+        color=discord.Color.blurple(),
+    )
+    await i.edit_original_response(content=None, embed=embed, view=EscolherModalidade(i.user.id, qtd))
+
+
+class EscolherModalidade(Privada):
+    def __init__(self, uid, qtd):
+        super().__init__(uid)
+        self.qtd = qtd
+
+    @discord.ui.button(label="Comprar por Grupo", emoji="👥", style=discord.ButtonStyle.success)
+    async def grupo(self, i, button):
+        await i.response.defer()
+        await oferecer(i, self.qtd)
+
+    @discord.ui.button(label="Comprar via Plus", emoji="⭐", style=discord.ButtonStyle.primary)
+    async def plus(self, i, button):
+        await self.calcular(i, "Plus")
+
+    @discord.ui.button(label="Comprar via Gamepass", emoji="🎮", style=discord.ButtonStyle.primary)
+    async def gamepass(self, i, button):
+        await self.calcular(i, "Gamepass")
+
+    async def calcular(self, i, metodo):
+        await i.response.defer()
+        cfg = await obter_configuracoes()
+        robux_gamepass = 0
+        if metodo == "Plus":
+            total = calcular_plus(self.qtd, cfg)
+        else:
+            total = calcular_gamepass(self.qtd, cfg)
+            robux_gamepass = calcular_quantidade_gamepass(self.qtd, cfg)
+        embed = criar_embed_resultado(
+            metodo, self.qtd, float(total), robux_gamepass=robux_gamepass, config=cfg,
+        )
+        view = RevisarOutraModalidade(
+            robux=self.qtd, valor=total, vip=False, desconto_aplicado=False,
+            metodo=metodo, robux_gamepass=robux_gamepass, uid=self.uid,
+        )
+        if not cfg.get("enabled_methods", {}).get(metodo, True):
+            view.confirmar.disabled = True
+        await i.edit_original_response(content=None, embed=embed, view=view)
+
+    @discord.ui.button(label="Cancelar", style=discord.ButtonStyle.danger)
+    async def cancelar(self, i, button):
+        await i.response.edit_message(content="Pedido cancelado.", embed=None, view=None)
+
+
+class RevisarOutraModalidade(ConfirmarPedido):
+    def __init__(self, *, uid, **kwargs):
+        super().__init__(**kwargs)
+        self.uid = uid
+
+    async def interaction_check(self, i):
+        if i.user.id == self.uid:
+            return True
+        await i.response.send_message("Este cálculo pertence a outro cliente.", ephemeral=True)
+        return False
+
+    @discord.ui.button(label="Voltar")
+    async def voltar(self, i, button):
+        if self._finalizado or (i.guild_id, i.user.id) in em_abertura:
+            return await i.response.send_message("Pedido já processado.", ephemeral=True)
+        self._finalizado = True
+        await i.response.defer()
+        await escolher_modalidade(i, self.robux)
 
 
 async def oferecer(i, qtd):
@@ -368,6 +445,11 @@ class Opcoes(Privada):
     @discord.ui.button(label="Usar cupom", emoji="🎟️", style=discord.ButtonStyle.primary)
     async def cupom(self, i, button):
         await i.response.send_modal(QuantidadeCupons(self.qtd))
+
+    @discord.ui.button(label="Voltar")
+    async def voltar(self, i, button):
+        await i.response.defer()
+        await escolher_modalidade(i, self.qtd)
 
 
 class QuantidadeCupons(discord.ui.Modal, title="Usar cupom"):
